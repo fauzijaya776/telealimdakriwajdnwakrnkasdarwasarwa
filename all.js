@@ -63,25 +63,38 @@ const pembeliDo = createPembeliDo({
     channel: process.env.TESTI_CHANNEL && !/^off$/i.test(process.env.TESTI_CHANNEL) ? process.env.TESTI_CHANNEL : '@testiAlimStore',
 });
 // === 2. INISIALISASI & KONEKSI DATABASE ===
-connectDB(); 
-
-// Inisialisasi Express App dan Telegraf Bot
+const { connectWithRetry, createDispatcher } = require('./bot_runtime');
+const protectTelegram = require('./telegram_timeout');
+const shutdown = new AbortController();
+const databaseReady = () => mongoose.connection.readyState === 1;
 const app = express();
 const bot = new Telegraf(process.env.BOT_TOKEN);
-// Setiap update Telegram diproses di LATAR BELAKANG. Tanpa ini Telegraf menunggu
-// handler selesai sebelum mengambil update berikutnya, jadi proses panjang
-// (cek Gmail, /statusdo, /cekdo, membuat QRIS) membuat bot diam untuk SEMUA pembeli.
-// Error tetap diteruskan ke bot.catch seperti biasa.
+protectTelegram(bot.telegram);
+const botRunner = require('./bot_runner')(bot);
+const dispatcher = createDispatcher((error, ctx) => bot.handleError(error, ctx));
+const broadcasts = new Map();
+
 bot.use((ctx, next) => {
-    Promise.resolve()
-        .then(next)
-        .catch((err) => {
-            try {
-                if (typeof bot.handleError === 'function') return bot.handleError(err, ctx);
-            } catch (e) { /* jatuh ke log di bawah */ }
-            console.error('[BOT] Error tak tertangani:', err);
-        })
-        .catch((e) => console.error('[BOT] Error di penanganan error:', e));
+    protectTelegram(ctx.telegram);
+    return dispatcher.dispatch(ctx, next);
+});
+bot.command('botstatus', async ctx => {
+    if (!ownerIdList().includes(String(ctx.from?.id)) || ctx.chat?.type !== 'private') return;
+    const stats = dispatcher.stats();
+    await ctx.reply([
+        'ALIM STORE • ' + (process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7),
+        'Polling: ' + (botRunner.isHealthy() ? 'aktif' : 'memulihkan'),
+        'Database: ' + (databaseReady() ? 'terhubung' : 'memulihkan'),
+        'Error polling terakhir: ' + (botRunner.lastFailure()?.code || '-'),
+        'Aktif: ' + stats.active + ', antrean: ' + stats.queued,
+        'Uptime: ' + Math.floor(process.uptime()) + ' detik',
+    ].join('\n'));
+});
+bot.use(async (ctx, next) => {
+    if (databaseReady()) return next();
+    const notice = 'Database sedang dipulihkan. Coba lagi sebentar. Jika sudah bayar, jangan bayar ulang.';
+    if (ctx.callbackQuery) return ctx.answerCbQuery(notice, { show_alert: true }).catch(() => {});
+    if (ctx.message && ctx.chat?.type === 'private') return ctx.reply(notice).catch(() => {});
 });
 // Tombol "Matikan notifikasi" di bawah setiap testimoni channel. Didaftarkan PALING AWAL
 // supaya subscriber channel yang menekannya tidak ikut tercatat sebagai user bot.
@@ -522,11 +535,10 @@ app.use(session({
 
 // Login panel web diambil dari env (Render -> Environment):
 //   ADMIN_USERNAME=...   ADMIN_PASSWORD=...
-// Kalau belum diisi, sementara masih memakai gen/gen (owner diberi peringatan).
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'gen';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'gen';
-const ADMIN_DEFAULT_LOGIN = !process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD;
-if (ADMIN_DEFAULT_LOGIN) console.warn('[PANEL] ADMIN_USERNAME/ADMIN_PASSWORD belum diisi di env -> login panel masih gen/gen (TIDAK AMAN).');
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const panelEnabled = Boolean(ADMIN_USERNAME && ADMIN_PASSWORD.trim() && !(ADMIN_USERNAME === 'gen' && ADMIN_PASSWORD === 'gen'));
+if (!panelEnabled) console.warn('[PANEL] Atur ADMIN_USERNAME dan ADMIN_PASSWORD untuk mengaktifkan login.');
 
 function safeEqual(a, b) {
     const crypto = require('crypto');
@@ -545,6 +557,7 @@ function clientIp(req) {
 }
 
 const authMiddleware = (req, res, next) => {
+    if (!panelEnabled) return res.status(503).send('Login panel belum dikonfigurasi.');
     if (req.session.loggedin) {
         res.locals.user = req.session.user;
         next();
@@ -557,6 +570,7 @@ const authMiddleware = (req, res, next) => {
 app.get('/login', (req, res) => res.render('login', { error: req.query.error, success: req.query.success, locals: {} }));
 
 app.post('/login', (req, res) => {
+    if (!panelEnabled) return res.status(503).send('Login panel belum dikonfigurasi.');
     const ip = clientIp(req);
     const now = Date.now();
     const rec = loginFails.get(ip);
@@ -910,6 +924,7 @@ app.post('/broadcast/send', authMiddleware, upload.single('image_file'), async (
 // Nama file aset HANYA boleh file gambar yang sudah ada di folder assets (mis. welcome.png).
 // Dulu nama dari form dipakai mentah -> "../views/login.ejs" bisa menimpa file server.
 const ASSET_DIR = path.join(__dirname, 'assets');
+const menuMedia = require('./menu_media')(path.join(ASSET_DIR, 'welcome.png'));
 const ASSET_TMP_DIR = path.join(__dirname, '.upload-tmp'); // di luar folder publik
 const ASSET_ALLOWED = new Set(['welcome.png']); // aset yang boleh diganti dari panel
 function safeAssetName(raw) {
@@ -951,6 +966,7 @@ app.post('/assets/replace', authMiddleware, (req, res) => {
         }
         try {
             await fs.rename(req.file.path, path.join(ASSET_DIR, name));
+            if (name === 'welcome.png') menuMedia.invalidate();
         } catch (e) {
             await fs.unlink(req.file.path).catch(() => {});
             return res.redirect('/assets?error=' + encodeURIComponent('Gagal menyimpan aset: ' + e.message));
@@ -1097,18 +1113,32 @@ async function findProductAndVariant(productId, variantSlug) {
     return { product, variant };
 }
 
+let menuStats;
+let refreshAfter = 0;
+function getMenuStats() {
+    if (!menuStats || Date.now() >= refreshAfter) {
+        refreshAfter = Infinity;
+        menuStats = Promise.all([
+            User.countDocuments({}).hint('_id_'),
+            Order.aggregate([{ $match: { status: 'PAID' } }, { $group: { _id: null, total: { $sum: '$quantity' } } }]),
+        ]).then(([totalUsers, sales]) => {
+            refreshAfter = Date.now() + 30000;
+            return { totalUsers, productsSoldCount: sales[0]?.total || 0 };
+        }).catch(error => {
+            menuStats = undefined;
+            throw error;
+        });
+    }
+    return menuStats;
+}
+
 async function generateStartMessageAndKeyboard(ctx) {
     const userId = ctx.from.id.toString();
     // FIX BUG: sebelumnya `User.findOne(...)` mengembalikan null untuk customer
     // baru, lalu `user.totalSpent` melempar TypeError -> muncul pesan
     // "Terjadi kesalahan saat memulai bot". Sekarang user dijamin ada.
     const user = ctx.state.user || await ensureUser(ctx.from);
-    const totalUsers = await User.countDocuments();
-    const productsSoldCountResult = await Order.aggregate([
-        { $match: { status: 'PAID' } },
-        { $group: { _id: null, total: { $sum: "$quantity" } } }
-    ]);
-    const productsSoldCount = productsSoldCountResult[0]?.total || 0;
+    const { totalUsers, productsSoldCount } = await getMenuStats();
 
     const totalSpentRp = (user.totalSpent || 0).toLocaleString('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 });
     const balanceRp = (user.balance || 0).toLocaleString('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 });
@@ -1155,11 +1185,22 @@ async function generateStartMessageAndKeyboard(ctx) {
     };
 }
 
+function menuProducts(skip, limit) {
+    return Product.aggregate([
+        { $sort: { name: 1, _id: 1 } }, { $skip: skip }, { $limit: limit },
+        { $project: { id: 1, name: 1, stockCount: { $sum: { $map: {
+            input: { $ifNull: ['$variants', []] }, as: 'variant',
+            in: { $cond: [{ $isArray: '$$variant.stock' }, { $size: '$$variant.stock' }, 0] },
+        } } } } },
+    ]);
+}
+
 async function generateProductListMessageAndKeyboard(page = 1) {
     const productsPerPage = 10;
     const totalProducts = await Product.countDocuments();
-    const totalPages = Math.ceil(totalProducts / productsPerPage);
-    const products = await Product.find({}).sort({ name: 1 }).skip((page - 1) * productsPerPage).limit(productsPerPage).lean();
+    const totalPages = Math.max(1, Math.ceil(totalProducts / productsPerPage));
+    page = Math.min(Math.max(1, page), totalPages);
+    const products = await menuProducts((page - 1) * productsPerPage, productsPerPage);
 
     let message = `*LIST PRODUK*\nPage ${page}/${totalPages}\n────────────✧\n`;
     const keyboardButtons = [];
@@ -1169,10 +1210,9 @@ async function generateProductListMessageAndKeyboard(page = 1) {
     } else {
         products.forEach((p, index) => {
             const productNumber = (page - 1) * productsPerPage + index + 1;
-            const variants = Array.isArray(p.variants) ? p.variants : [];
-            const totalStock = variants.reduce((sum, v) => sum + (Array.isArray(v.stock) ? v.stock.length : 0), 0);
+            const totalStock = p.stockCount;
             const stockEmoji = totalStock > 0 ? '✅' : '❌';
-            message += `${stockEmoji} *[${productNumber}]* ${escapeMd(String(p.name || '-').toUpperCase())} → x${totalStock}\n`;
+            message += `${stockEmoji} *[${productNumber}]* ${escapeMd(Array.from(String(p.name || '-').toUpperCase()).slice(0, 75).join(''))} → x${totalStock}\n`;
             keyboardButtons.push(Markup.button.callback(`${productNumber}`, `show_product_${p.id}_page_${page}`));
         });
     }
@@ -1203,7 +1243,7 @@ async function generateProductListMessageAndKeyboard(page = 1) {
 // sehingga customer bisa langsung menekan nomor produk untuk melihat detail
 // dan membeli tanpa harus membuka menu 'List Produk' lagi.
 async function generateStockMessageAndKeyboard() {
-    const products = await Product.find({}).sort({ name: 1 }).lean();
+    const products = await menuProducts(0, 51);
     let message = `🛒 *Informasi Stok*\n- Tanggal: ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })}\n────────────✧\n`;
     const productButtons = [];
 
@@ -1211,18 +1251,20 @@ async function generateStockMessageAndKeyboard() {
         message += 'Saat ini belum ada produk yang tersedia.';
     } else {
         products.forEach((p, index) => {
-            const variants = Array.isArray(p.variants) ? p.variants : [];
-            const totalStock = variants.reduce((sum, v) => sum + (Array.isArray(v.stock) ? v.stock.length : 0), 0);
+            const totalStock = p.stockCount;
             const stockEmoji = totalStock > 0 ? '✅' : '❌';
             const productNumber = index + 1;
             // FIX BUG: nama produk di-escape agar karakter _ * ` [ ] tidak
             // merusak parsing Markdown (pesan gagal terkirim).
-            message += `${stockEmoji} *[${productNumber}]* ${escapeMd(String(p.name || '-').toUpperCase())} → x${totalStock}\n`;
+            const line = `${stockEmoji} *[${productNumber}]* ${escapeMd(Array.from(String(p.name || '-').toUpperCase()).slice(0, 75).join(''))} → x${totalStock}\n`;
+            if (productButtons.length >= 50 || message.length + line.length > 3800) return;
+            message += line;
             // Batas aman inline keyboard Telegram (maks 100 tombol / pesan).
             if (productButtons.length < 50) {
                 productButtons.push(Markup.button.callback(`${productNumber}`, `show_product_${p.id}_page_1`));
             }
         });
+        if (products.length > productButtons.length) message += 'Produk lainnya tersedia di List Produk.\n';
         message += `────────────✧\n`;
         message += `_Tekan tombol angka di bawah untuk melihat detail varian & membeli._`;
     }
@@ -1594,30 +1636,8 @@ async function generatePaymentMessageAndKeyboard(productId, variantSlug, quantit
 bot.start(async (ctx) => {
     try {
         const { message, keyboard, inlineKeyboard } = await generateStartMessageAndKeyboard(ctx);
-        const imagePath = path.join(__dirname, 'assets', 'welcome.png');
-        // FIX BUG: kalau assets/welcome.png hilang, replyWithPhoto melempar
-        // error dan customer hanya melihat "Terjadi kesalahan saat memulai bot".
-        const fileExists = await fs.access(imagePath).then(() => true).catch(() => false);
-
-        // Set dulu keyboard bawah (reply keyboard) lewat pesan kecil, lalu kirim
-        // pesan utama berisi tombol INLINE (Lihat Produk / Cek Stok / Riwayat).
-        // Dengan begitu customer punya DUA-duanya: menu bawah + tombol inline.
         await ctx.reply('🏠 Menu utama:', { reply_markup: keyboard.reply_markup }).catch(() => {});
-
-        if (fileExists) {
-            // Tombol inline dilampirkan langsung ke pesan foto welcome.
-            await ctx.replyWithPhoto(
-                { source: imagePath },
-                {
-                    caption: message,
-                    parse_mode: 'Markdown',
-                    reply_markup: inlineKeyboard.reply_markup
-                }
-            );
-        } else {
-            await ctx.reply(message, { parse_mode: 'Markdown', reply_markup: inlineKeyboard.reply_markup });
-        }
-
+        await menuMedia.send(ctx, message, inlineKeyboard);
     } catch (error) {
         console.error('Error in /start:', error);
         // Fallback terakhir: kirim tanpa Markdown supaya user tetap dapat menu.
@@ -1688,51 +1708,24 @@ bot.action('open_admin', async (ctx) => {
 
 bot.action(/^list_products_(\d+)$/, async (ctx) => {
     try {
-        await ctx.answerCbQuery();
+        await ctx.answerCbQuery().catch(() => {});
         const page = parseInt(ctx.match[1]);
         const { message, keyboard } = await generateProductListMessageAndKeyboard(page);
-        const imagePath = path.join(__dirname, 'assets', 'welcome.png');
-        const fileExists = await fs.access(imagePath).then(() => true).catch(() => false);
-
-        if (fileExists) {
-            if (ctx.callbackQuery.message.photo) {
-                await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-            } else {
-                // Bot hanya boleh menghapus pesannya sendiri dalam 48 jam.
-                // Pesan broadcast lama akan gagal dihapus -> jangan sampai
-                // itu membuat tombolnya mati.
-                await ctx.deleteMessage().catch(() => {});
-                await ctx.replyWithPhoto(
-                    { source: imagePath },
-                    { caption: message, parse_mode: 'Markdown', reply_markup: keyboard.reply_markup }
-                );
-            }
-        } else {
-            await ctx.editMessageText(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-        }
+        await menuMedia.replace(ctx, message, keyboard);
     } catch (error) {
         console.error('Error in list_products:', error);
+        await ctx.reply('Menu belum dapat ditampilkan. Coba lagi sebentar.').catch(() => {});
     }
 });
 
 bot.action('back_to_start', async (ctx) => {
     try {
-        await ctx.answerCbQuery();
-        const { message, keyboard } = await generateStartMessageAndKeyboard(ctx);
-        const imagePath = path.join(__dirname, 'assets', 'welcome.png');
-        const fileExists = await fs.access(imagePath).then(() => true).catch(() => false);
-
-        await ctx.deleteMessage();
-        if (fileExists) {
-            await ctx.replyWithPhoto(
-                { source: imagePath },
-                { caption: message, parse_mode: 'Markdown', reply_markup: keyboard.reply_markup }
-            );
-        } else {
-            await ctx.reply(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-        }
+        await ctx.answerCbQuery().catch(() => {});
+        const { message, inlineKeyboard } = await generateStartMessageAndKeyboard(ctx);
+        await menuMedia.replace(ctx, message, inlineKeyboard);
     } catch (error) {
         console.error('Error in back_to_start:', error);
+        await ctx.reply('Menu belum dapat ditampilkan. Coba lagi sebentar.').catch(() => {});
     }
 });
 
@@ -2788,7 +2781,16 @@ async function fulfillQrinPaidOrder(orderId) {
 // ===== Webhook / Callback QRIN =====
 // Daftarkan URL callback di QRIN ke: https://alimcloud.id/callback
 // Tanda tangan: header X-Callback-Signature = HMAC-SHA256(raw body, QRIN_TOKEN).
-app.get(['/health', '/ping'], (req, res) => res.status(200).json({ status: 'ok', paymentGateway: 'qrin', qrinConfigured: Boolean(process.env.QRIN_TOKEN) }));
+app.get(['/health', '/ping', '/ready'], (req, res) => {
+    const telegram = botRunner.isHealthy();
+    const database = databaseReady();
+    const ready = telegram && database;
+    const healthy = req.path === '/ready' ? ready : botRunner.isAlive();
+    res.set('Cache-Control', 'no-store').status(healthy ? 200 : 503).json({
+        status: ready ? 'ok' : 'recovering', telegram, database,
+        paymentGateway: qrisGw.active(), qrinConfigured: Boolean(process.env.QRIN_TOKEN),
+    });
+});
 
 app.post(['/callback', '/qrin/callback'], async (req, res) => {
     try {
@@ -3041,13 +3043,7 @@ bot.command('leaderboard', async (ctx) => {
 bot.hears('🛒 List Produk', async (ctx) => {
     try {
         const { message, keyboard } = await generateProductListMessageAndKeyboard(1);
-        const imagePath = path.join(__dirname, 'assets', 'welcome.png');
-        const fileExists = await fs.access(imagePath).then(() => true).catch(() => false);
-        if (fileExists) {
-            await ctx.replyWithPhoto({ source: imagePath }, { caption: message, parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-        } else {
-            await ctx.reply(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-        }
+        await menuMedia.send(ctx, message, keyboard);
     } catch (error) {
         console.error('Error in hears List Produk:', error);
         await ctx.reply('❌ Terjadi kesalahan saat menampilkan produk.');
@@ -3241,6 +3237,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
             const message = ctx.message.text;
             delete userStates[userId];
 
+            if (broadcasts.has(userId)) return ctx.reply('Broadcast sebelumnya masih berjalan.');
             const statusMessage = await ctx.reply('⏳ Menyiapkan broadcast...');
 
             // Helper edit status yang TIDAK PERNAH melempar error. Inilah bug
@@ -3261,16 +3258,17 @@ bot.hears(/^[^\/]/, async (ctx) => {
                 }
             };
 
-            const result = await runBroadcast(ctx.telegram, {
+            const task = runBroadcast(bot.telegram, {
                 text: message,
                 attachStock: true,
                 onProgress: (done, running) => updateStatus(
                     `⏳ *Mengirim broadcast...*\n\n` +
                     `Terkirim: ${running.success} / ${running.total}`
                 )
-            });
-
-            await updateStatus(formatBroadcastSummary(result));
+            }).then(result => updateStatus(formatBroadcastSummary(result)))
+                .catch(() => updateStatus('Broadcast terhenti sebelum selesai.'))
+                .finally(() => broadcasts.delete(userId));
+            broadcasts.set(userId, task);
             
         } else if (userState.state === 'awaiting_snk') {
             const newSnk = ctx.message.text;
@@ -3842,58 +3840,50 @@ bot.telegram.setMyCommands([
 ]).then(() => {
     console.log('Menu perintah berhasil diatur.');
 }).catch(err => {
-    console.error('Gagal mengatur menu perintah:', err);
+    console.error('Gagal mengatur menu perintah:', err.code || err.name);
 });
 
 // Jalankan Admin Panel Express
-app.listen(PORT, () => {
-    console.log(`✅ Admin panel berjalan di http://localhost:${PORT}`);
+const server = app.listen(PORT, () => console.log('[WEB] Listening', PORT));
+botRunner.start().catch(error => {
+    console.error('[BOT] Supervisor gagal:', error.name);
+    stopService('supervisor', 1);
 });
 
-// Jalankan Telegram Bot
-bot.launch().then(() => {
-    console.log('✅ Bot Telegram berhasil terhubung dan berjalan...');
-}).catch(err => {
-    console.error('❌ Error saat menjalankan bot:', err);
-});
-
-// Pembersihan storage: sekali saat start (ditunda 30 detik agar koneksi DB
-// dan pembuatan index selesai dulu), lalu berkala.
-setTimeout(runStorageMaintenance, 30 * 1000);
-setInterval(runStorageMaintenance, MAINTENANCE_INTERVAL_HOURS * 60 * 60 * 1000);
-
-// Pengecekan akun DigitalOcean di stok: 60 detik setelah start, lalu tiap 1 jam.
-// Akun locked otomatis dihapus dari stok & dilaporkan ke OWNER_ID.
-setTimeout(() => docheck.runDigitalOceanCheck(bot), 60 * 1000);
-setInterval(() => docheck.runDigitalOceanCheck(bot), docheck.CHECK_INTERVAL_MS);
-
-// Rekonsiliasi order Pakasir yang mungkin dibayar saat bot mati (ditunda 20 detik).
-setTimeout(sweepPakasirOrders, 20 * 1000);
-if (ADMIN_DEFAULT_LOGIN) {
-    setTimeout(() => {
-        for (const id of ownerIdList()) {
-            bot.telegram.sendMessage(id,
-                '⚠️ Login panel web masih memakai gen/gen (tidak aman).\n' +
-                'Isi ADMIN_USERNAME dan ADMIN_PASSWORD di Environment Render, lalu deploy ulang.'
-            ).catch(() => {});
-        }
-    }, 25 * 1000);
+function schedule(job, firstDelay, interval) {
+    const run = () => {
+        if (shutdown.signal.aborted || !databaseReady()) return;
+        Promise.resolve().then(job).catch(error => console.error('[JOB]', job.name, error.name));
+    };
+    setTimeout(run, firstDelay).unref();
+    setInterval(run, interval).unref();
 }
-// Cek ulang berkala: pembayaran telat / setelah restart tetap diproses.
-setInterval(sweepPakasirOrders, 2 * 60 * 1000);
-
-// Jaring pengaman: error tak tertangkap tidak mematikan seluruh bot, cukup dilaporkan.
-process.on('unhandledRejection', (reason) => {
-    console.error('[UNHANDLED REJECTION]', reason);
-    const owners = (process.env.OWNER_ID || '').split(',').map(id => id.trim()).filter(Boolean);
-    const msg = (reason && reason.message) ? reason.message : String(reason);
-    for (const o of owners) bot.telegram.sendMessage(o, `⚠️ [BOT] Unhandled rejection:\n${msg}`).catch(() => {});
-});
-process.on('uncaughtException', (err) => {
-    console.error('[UNCAUGHT EXCEPTION]', err);
-    const owners = (process.env.OWNER_ID || '').split(',').map(id => id.trim()).filter(Boolean);
-    for (const o of owners) bot.telegram.sendMessage(o, `⚠️ [BOT] Uncaught exception:\n${err.message}`).catch(() => {});
+connectWithRetry(connectDB, shutdown.signal).then(() => {
+    if (shutdown.signal.aborted) return;
+    schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
+    schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
+    schedule(sweepPakasirOrders, 20000, 120000);
 });
 
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+async function stopService(reason, code = 0) {
+    if (shutdown.signal.aborted) return;
+    shutdown.abort();
+    const deadline = setTimeout(() => process.exit(code), code ? 1000 : 25000);
+    botRunner.stop(reason);
+    const closed = new Promise(resolve => server.close(resolve));
+    try {
+        await Promise.all([closed, dispatcher.drain()]);
+        await Promise.allSettled(broadcasts.values());
+        await mongoose.disconnect();
+    } finally {
+        clearTimeout(deadline);
+        process.exit(code);
+    }
+}
+process.on('unhandledRejection', error => console.error('[REJECTION]', error?.name, error?.code));
+process.once('uncaughtException', error => {
+    console.error('[FATAL]', error.name, error.code);
+    stopService('uncaughtException', 1);
+});
+process.once('SIGINT', () => stopService('SIGINT'));
+process.once('SIGTERM', () => stopService('SIGTERM'));
