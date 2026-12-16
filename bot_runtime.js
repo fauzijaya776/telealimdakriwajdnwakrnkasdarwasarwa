@@ -35,6 +35,7 @@ function createDispatcher(onError, limit = 10, capacity = 40) {
                 .catch(error => onError(error, job.ctx))
                 .catch(error => console.error('[BOT] Handler error:', error.name))
                 .finally(() => {
+                    job.finish?.(true);
                     busy.delete(job.key);
                     if (busy.size + queued.length < capacity && wakePoll) {
                         wakePoll();
@@ -46,11 +47,15 @@ function createDispatcher(onError, limit = 10, capacity = 40) {
         }
     }
     return {
-        dispatch(ctx, next) {
+        dispatch(ctx, next, trackCompletion = false) {
             if (draining) return;
             const key = String(ctx.from?.id || ctx.chat?.id || 'channel');
-            queued.push({ ctx, key, next });
+            if (trackCompletion && busy.size + queued.length >= capacity) return;
+            let finish;
+            const done = trackCompletion && new Promise(resolve => { finish = resolve; });
+            queued.push({ ctx, key, next, finish });
             pump();
+            if (trackCompletion) return done;
             if (busy.size + queued.length >= capacity) {
                 // Wake as soon as ANY slot opens, even when this buyer has a slow job.
                 capacityWaiter ||= new Promise(resolve => { wakePoll = resolve; });

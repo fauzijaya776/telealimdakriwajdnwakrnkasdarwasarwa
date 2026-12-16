@@ -68,26 +68,38 @@ const pembeliDo = createPembeliDo({
 const { connectWithRetry, createDispatcher } = require('./bot_runtime');
 const protectTelegram = require('./telegram_timeout');
 const shutdown = new AbortController();
-const databaseReady = () => mongoose.connection.readyState === 1;
+let initialized = false;
+const databaseReady = () => initialized && mongoose.connection.readyState === 1;
 const app = express();
 const bot = new Telegraf(process.env.BOT_TOKEN);
 protectTelegram(bot.telegram);
 const dispatcher = createDispatcher((error, ctx) => bot.handleError(error, ctx));
-const botRunner = require('./bot_runner')(bot, dispatcher);
+// Render can wake on an incoming HTTPS update. Outside Render keep long polling.
+const botRunner = process.env.RENDER_EXTERNAL_URL && process.env.TELEGRAM_TRANSPORT !== 'polling'
+    ? require('./webhook_runner')({ bot, app, db: mongoose.connection, token: process.env.BOT_TOKEN,
+        origin: process.env.RENDER_EXTERNAL_URL, primary: process.env.TELEGRAM_PRODUCTION_URL || undefined,
+        configuredSecret: process.env.TELEGRAM_WEBHOOK_SECRET, dataReady: databaseReady,
+        onInterrupted: async update => {
+            const chat = update.message?.chat || update.callback_query?.message?.chat;
+            if (chat?.type === 'private') await bot.telegram.sendMessage(chat.id,
+                'Bot terhenti saat memproses permintaan. Periksa riwayat dan status pesanan. Jika sudah membayar, hubungi admin dan jangan bayar ulang.');
+        },
+    }) : require('./bot_runner')(bot, dispatcher);
 const broadcasts = new Map();
 
 bot.use((ctx, next) => {
     protectTelegram(ctx.telegram);
-    return dispatcher.dispatch(ctx, next);
+    if (!botRunner.once) return dispatcher.dispatch(ctx, next);
+    botRunner.track(ctx.update, dispatcher.dispatch(ctx, () => botRunner.once(ctx.update, next), true));
 });
 bot.command('botstatus', async ctx => {
     if (!ownerIdList().includes(String(ctx.from?.id)) || ctx.chat?.type !== 'private') return;
     const stats = dispatcher.stats();
     await ctx.reply([
         'ALIM STORE • ' + (process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7),
-        'Polling: ' + (botRunner.isHealthy() ? 'aktif' : 'memulihkan'),
+        'Telegram (' + (botRunner.mode || 'polling') + '): ' + (botRunner.isHealthy() ? 'aktif' : 'memulihkan'),
         'Database: ' + (databaseReady() ? 'terhubung' : 'memulihkan'),
-        'Error polling terakhir: ' + (botRunner.lastFailure()?.code || '-'),
+        'Error Telegram terakhir: ' + (botRunner.lastFailure()?.code || '-'),
         'Aktif: ' + stats.active + ', antrean: ' + stats.queued,
         'Uptime: ' + Math.floor(process.uptime()) + ' detik',
     ].join('\n'));
@@ -2448,9 +2460,9 @@ app.get(['/health', '/ping', '/ready'], (req, res) => {
     const telegram = botRunner.isHealthy();
     const database = databaseReady();
     const ready = telegram && database;
-    const healthy = req.path === '/ready' ? ready : botRunner.isAlive();
+    const healthy = req.path === '/ready' ? ready : botRunner.mode !== 'standby' && botRunner.isAlive();
     res.set('Cache-Control', 'no-store').status(healthy ? 200 : 503).json({
-        status: ready ? 'ok' : 'recovering', telegram, database,
+        status: ready ? 'ok' : 'recovering', transport: botRunner.mode || 'polling', telegram, database,
         paymentGateway: qrisGw.active(), qrinConfigured: Boolean(process.env.QRIN_TOKEN),
     });
 });
@@ -3366,18 +3378,24 @@ botRunner.start().catch(error => {
 });
 
 function schedule(job, firstDelay, interval) {
-    const run = () => {
-        if (shutdown.signal.aborted || !databaseReady()) return;
-        Promise.resolve().then(job).catch(error => console.error('[JOB]', job.name, error.name));
+    let running = false;
+    const run = async () => {
+        if (running || shutdown.signal.aborted || !databaseReady()) return;
+        running = true;
+        try { await job(); }
+        catch (error) { console.error('[JOB]', job.name, error.name); }
+        finally { running = false; }
     };
     setTimeout(run, firstDelay).unref();
     setInterval(run, interval).unref();
 }
 connectWithRetry(async () => {
-    if (!databaseReady()) await connectDB();
+    if (mongoose.connection.readyState !== 1) await connectDB();
     await Order.updateMany({ status: 'PENDING', expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
 }, shutdown.signal).then(() => {
     if (shutdown.signal.aborted) return;
+    initialized = true;
+    if (botRunner.mode === 'standby') return;
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
     schedule(sweepPakasirOrders, 5000, 60000);
