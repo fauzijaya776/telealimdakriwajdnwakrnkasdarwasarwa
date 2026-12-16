@@ -93,6 +93,11 @@ const botRunner = process.env.RENDER_EXTERNAL_URL && process.env.TELEGRAM_TRANSP
     }) : require('./bot_runner')(bot, dispatcher);
 const broadcasts = new Map();
 
+const serviceMonitor = require('./service_monitor')({
+    runner: botRunner, owners: ownerIdList, queue: dispatcher,
+    databaseReady: databaseReady,
+});
+serviceMonitor.attach(bot);
 bot.use((ctx, next) => {
     protectTelegram(ctx.telegram);
     if (!botRunner.once) return dispatcher.dispatch(ctx, next);
@@ -531,23 +536,25 @@ app.post('/login', (req, res) => {
     const now = Date.now();
     const rec = loginFails.get(ip);
     if (rec && rec.count >= 5 && now - rec.first < 15 * 60 * 1000) {
+        serviceMonitor.loginFailure(true);
         return res.redirect('/login?error=' + encodeURIComponent('Terlalu banyak percobaan. Coba lagi 15 menit lagi.'));
     }
     const { username, password } = req.body;
     if (safeEqual(username, ADMIN_USERNAME) && safeEqual(password, ADMIN_PASSWORD)) {
         loginFails.delete(ip);
-        req.session.regenerate(() => {
+        req.session.regenerate(error => {
+            if (error || !req.session) return res.status(503).send("Sesi login belum tersedia.");
             req.session.loggedin = true;
             req.session.user = { username: String(username) };
             res.redirect('/');
         });
     } else {
-        if (!rec || now - rec.first >= 15 * 60 * 1000) loginFails.set(ip, { count: 1, first: now });
-        else rec.count += 1;
-        if (loginFails.size > 5000) {
-            // buang catatan yang sudah lewat 15 menit saja (bukan semuanya)
-            for (const [k, v] of loginFails) if (now - v.first >= 15 * 60 * 1000) loginFails.delete(k);
-        }
+        serviceMonitor.loginFailure();
+        if (!rec || now - rec.first >= 15 * 60 * 1000) {
+            loginFails.delete(ip);
+            if (loginFails.size >= 5000) loginFails.delete(loginFails.keys().next().value);
+            loginFails.set(ip, { count: 1, first: now });
+        } else rec.count++;
         res.redirect('/login?error=Invalid username or password');
     }
 });
@@ -2424,7 +2431,7 @@ app.get(['/health', '/ping', '/ready', '/live'], (req, res) => {
     const telegram = botRunner.isHealthy();
     const database = databaseReady();
     const ready = telegram && database;
-    const healthy = req.path === '/live' ? botRunner.isAlive() : ready;
+    const healthy = req.path === '/ready' ? ready : botRunner.isAlive();
     res.set('Cache-Control', 'no-store').status(healthy ? 200 : 503).json({
         status: ready ? 'ok' : 'recovering', transport: botRunner.mode || 'polling', telegram, database,
         paymentGateway: qrisGw.active(), qrinConfigured: Boolean(process.env.QRIN_TOKEN),
