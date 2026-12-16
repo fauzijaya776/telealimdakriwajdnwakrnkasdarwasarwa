@@ -79,6 +79,12 @@ const botRunner = process.env.RENDER_EXTERNAL_URL && process.env.TELEGRAM_TRANSP
     ? require('./webhook_runner')({ bot, app, db: mongoose.connection, token: process.env.BOT_TOKEN,
         origin: process.env.RENDER_EXTERNAL_URL, primary: process.env.TELEGRAM_PRODUCTION_URL || undefined,
         configuredSecret: process.env.TELEGRAM_WEBHOOK_SECRET, dataReady: databaseReady,
+        onIncident: async (code, backlog) => {
+            const message = '⚠️ Bot mengalami gangguan lebih dari 2 menit. Kode ' + code +
+                '. Antrean Telegram ' + backlog + '. Cek /botstatus dan log Render.';
+            await Promise.allSettled(ownerIdList().map(id => bot.telegram.sendMessage(id, message)));
+        },
+        onStall: () => stopService('stalled', 1),
         onInterrupted: async update => {
             const chat = update.message?.chat || update.callback_query?.message?.chat;
             if (chat?.type === 'private') await bot.telegram.sendMessage(chat.id,
@@ -95,12 +101,14 @@ bot.use((ctx, next) => {
 bot.command('botstatus', async ctx => {
     if (!ownerIdList().includes(String(ctx.from?.id)) || ctx.chat?.type !== 'private') return;
     const stats = dispatcher.stats();
+    const web = botRunner.stats?.();
     await ctx.reply([
         'ALIM STORE • ' + (process.env.RENDER_GIT_COMMIT || 'lokal').slice(0, 7),
         'Telegram (' + (botRunner.mode || 'polling') + '): ' + (botRunner.isHealthy() ? 'aktif' : 'memulihkan'),
         'Database: ' + (databaseReady() ? 'terhubung' : 'memulihkan'),
         'Error Telegram terakhir: ' + (botRunner.lastFailure()?.code || '-'),
         'Aktif: ' + stats.active + ', antrean: ' + stats.queued,
+        'Webhook tertunda: ' + (web?.backlog ?? '-') + ' | Terlama: ' + Math.floor((web?.oldestMs || 0)/1000) + ' detik',
         'Uptime: ' + Math.floor(process.uptime()) + ' detik',
     ].join('\n'));
 });
@@ -468,6 +476,7 @@ const upload = multer({ storage });
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
 
+app.use('/products/stock/update', bodyParser.urlencoded({ extended:false, limit:'2mb' }));
 app.use(bodyParser.urlencoded({ extended: true }));
 // verify: simpan body mentah untuk validasi tanda tangan webhook QRIN.
 app.use(bodyParser.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
@@ -671,6 +680,8 @@ app.get('/products/variants/delete/:id/:slug', authMiddleware, async (req, res) 
     }
 });
 // --- Rute Utama Admin Panel ---
+const panel = require('./panel_data');
+const panelRoute = handler => (req, res, next) => handler(req, res).catch(next);
 
 app.get('/', authMiddleware, async (req, res) => {
     try {
@@ -683,15 +694,8 @@ app.get('/', authMiddleware, async (req, res) => {
             .limit(5)
             .select('amount paidAt productName variantName customerInfo')
             .lean();
-        const products = await Product.find({});
-        
-        // HAPUS ATAU BERI KOMENTAR BARIS INI
-        // const totalRevenue = paidOrders.reduce((sum, order) => sum + (order.amount || 0), 0);
-
-        // TAMBAHKAN LOGIKA BARU UNTUK MENGAMBIL SALDO
+        const totalStock = await panel.countStock(Product);
         const linkquBalance = await linkqu.checkBalance();
-
-        const totalStock = products.flatMap(p => p.variants).reduce((sum, v) => sum + (v.stock?.length || 0), 0);
         const recentTransactions = paidOrders;
         
         // UBAH CARA ANDA MENGIRIM DATA KE VIEW
@@ -712,16 +716,16 @@ app.get('/', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/products', authMiddleware, async (req, res) => {
-    const products = await Product.find({}).lean();
-    products.forEach(p => {
-        p.totalStock = p.variants.reduce((sum, v) => sum + (v.stock?.length || 0), 0);
-    });
+app.get('/products', authMiddleware, panelRoute(async (req, res) => {
+    const page = panel.pageOf(req.query.page);
+    const rows = await panel.listProducts(Product, page);
+    const hasMore = rows.length > panel.pageSize;
+    const products = rows.slice(0, panel.pageSize);
     res.render('layout', {
         page: 'products',
-        body: await ejs.renderFile(path.join(__dirname, 'views/products.ejs'), { products, error: req.query.error, locals: { error: req.query.error } })
+        body: await ejs.renderFile(path.join(__dirname, 'views/products.ejs'), { page, hasMore, products, error: req.query.error, locals: { error: req.query.error } })
     });
-});
+}));
 
 app.post('/products/add', authMiddleware, async (req, res) => {
     try {
@@ -736,20 +740,15 @@ app.post('/products/add', authMiddleware, async (req, res) => {
     }
 });
 
-app.get('/products/manage/:id', authMiddleware, async (req, res) => {
-    const product = await Product.findOne({ id: req.params.id }).lean();
+app.get('/products/manage/:id', authMiddleware, panelRoute(async (req, res) => {
+    const product = await Product.findOne({ id:req.params.id }).select('-variants.reserved_stock').lean();
     if (!product) return res.status(404).send('Product not found');
-    // Simpan salinan stok SAAT halaman dibuka -> saat disimpan, hanya PERUBAHAN yang
-    // diterapkan (akun yang terjual selama halaman terbuka tidak balik ke stok).
-    req.session.stockSnap = req.session.stockSnap || {};
-    for (const v of product.variants || []) {
-        req.session.stockSnap[`${product.id}|${v.slug}`] = Array.isArray(v.stock) ? v.stock : [];
-    }
+    for (const variant of product.variants || []) variant.stockVersion = panel.version(variant.stock || []);
     res.render('layout', {
         page: 'products',
         body: await ejs.renderFile(path.join(__dirname, 'views/manage-product.ejs'), { product })
     });
-});
+}));
 
 app.post('/products/edit/:id', authMiddleware, async (req, res) => {
     await Product.updateOne({ id: req.params.id }, { $set: { name: req.body.name, description: req.body.description } });
@@ -782,28 +781,11 @@ app.get('/products/variants/delete/:id/:slug', authMiddleware, async (req, res) 
     res.redirect(`/products/manage/${req.params.id}`);
 });
 
-app.post('/products/stock/update/:id/:slug', authMiddleware, async (req, res) => {
-    const key = `${req.params.id}|${req.params.slug}`;
-    const snap = req.session.stockSnap && req.session.stockSnap[key];
-    if (!Array.isArray(snap)) {
-        return res.status(409).send('Halaman stok sudah kedaluwarsa. Kembali, muat ulang halaman produk, lalu simpan lagi.');
-    }
-    const submitted = String(req.body.current_stock || '').split(/\r?\n/).filter(line => line.trim() !== '');
-    // Hitung selisih (dengan memperhatikan duplikat) antara salinan awal & isi form.
-    const count = (arr) => arr.reduce((m, x) => m.set(x, (m.get(x) || 0) + 1), new Map());
-    const before = count(snap);
-    const after = count(submitted);
-    const removed = [];
-    const added = [];
-    for (const [item, n] of before) if ((after.get(item) || 0) < n) removed.push(item);
-    for (const [item, n] of after) for (let i = (before.get(item) || 0); i < n; i++) added.push(item);
-    const filter = { id: req.params.id, "variants.slug": req.params.slug };
-    if (removed.length) await Product.updateOne(filter, { $pull: { "variants.$.stock": { $in: removed } } });
-    if (added.length) await Product.updateOne(filter, { $push: { "variants.$.stock": { $each: added } } });
-    delete req.session.stockSnap[key];
-    console.log(`[PANEL] Stok ${key}: +${added.length} / -${removed.length} (perubahan saja, stok terbaru tidak ditimpa).`);
-    res.redirect(`/products/manage/${req.params.id}`);
-});
+app.post('/products/stock/update/:id/:slug', authMiddleware, panelRoute(async (req, res) => {
+    const saved = await panel.saveStock(Product, req.params.id, req.params.slug, req.body);
+    if (!saved) return res.status(409).send('Stok berubah, duplikat, atau sedang dipesan. Muat ulang produk sebelum menyimpan.');
+    res.redirect('/products/manage/' + encodeURIComponent(req.params.id));
+}));
 
 app.post('/products/variants/bulk/:id/:slug', authMiddleware, async (req, res) => {
     const { min_quantity, price_per_item } = req.body;
@@ -816,13 +798,16 @@ app.post('/products/variants/bulk/:id/:slug', authMiddleware, async (req, res) =
     res.redirect(`/products/manage/${req.params.id}`);
 });
 
-app.get('/users', authMiddleware, async (req, res) => {
-    const users = await User.find({}).lean();
+app.get('/users', authMiddleware, panelRoute(async (req, res) => {
+    const page = panel.pageOf(req.query.page);
+    const rows = await User.find({}, 'id username totalSpent').sort({ _id:1 }).skip((page-1)*panel.pageSize).limit(panel.pageSize+1).lean();
+    const hasMore = rows.length > panel.pageSize;
+    const users = rows.slice(0, panel.pageSize);
     res.render('layout', {
         page: 'users',
-        body: await ejs.renderFile(path.join(__dirname, 'views/users.ejs'), { users })
+        body: await ejs.renderFile(path.join(__dirname, 'views/users.ejs'), { page, hasMore, users })
     });
-});
+}));
 
 app.get('/broadcast', authMiddleware, async (req, res) => {
     res.render('layout', {
@@ -1623,30 +1608,9 @@ bot.action('show_stock', async (ctx) => {
     }
 });
 
-bot.action('show_history', async (ctx) => {
-    try {
-        await ctx.answerCbQuery();
-        const userId = ctx.from.id.toString();
-        const userPaidOrders = await Order.find({ "customerInfo.telegramUserId": userId, status: 'PAID' }).lean();
-        if (userPaidOrders.length === 0) {
-            return ctx.reply('Anda belum memiliki riwayat transaksi yang berhasil.');
-        }
-        const purchaseSummary = {};
-        userPaidOrders.forEach(order => {
-            const key = `${order.productName} ${order.variantName}`;
-            purchaseSummary[key] = (purchaseSummary[key] || 0) + order.quantity;
-        });
-        let message = `📋 *RIWAYAT PEMBELIAN ANDA*\nTotal Transaksi Berhasil: ${userPaidOrders.length}\n────────────✧\n`;
-        Object.entries(purchaseSummary).forEach(([itemName, qty], index) => {
-            message += `${index + 1}. ${itemName} x ${qty}\n`;
-        });
-        message += `────────────✧`;
-        await ctx.reply(message, { parse_mode: 'Markdown' });
-    } catch (error) {
-        console.error('Error in show_history:', error);
-        await ctx.reply('❌ Gagal mengambil riwayat transaksi.');
-    }
-});
+const showHistory = require('./purchase_history')(Order, Markup);
+bot.action('show_history', showHistory);
+bot.action(/^history_page_(\d+)$/, showHistory);
 
 bot.action('open_admin', async (ctx) => {
     try {
@@ -2456,11 +2420,11 @@ bot.action(/^cancel_payment_pakasir_(.*)$/, async ctx => {
 // ===== Webhook / Callback QRIN =====
 // Daftarkan URL callback di QRIN ke: https://alimcloud.id/callback
 // Tanda tangan: header X-Callback-Signature = HMAC-SHA256(raw body, QRIN_TOKEN).
-app.get(['/health', '/ping', '/ready'], (req, res) => {
+app.get(['/health', '/ping', '/ready', '/live'], (req, res) => {
     const telegram = botRunner.isHealthy();
     const database = databaseReady();
     const ready = telegram && database;
-    const healthy = req.path === '/ready' ? ready : botRunner.mode !== 'standby' && botRunner.isAlive();
+    const healthy = req.path === '/live' ? botRunner.isAlive() : ready;
     res.set('Cache-Control', 'no-store').status(healthy ? 200 : 503).json({
         status: ready ? 'ok' : 'recovering', transport: botRunner.mode || 'polling', telegram, database,
         paymentGateway: qrisGw.active(), qrinConfigured: Boolean(process.env.QRIN_TOKEN),
@@ -2597,29 +2561,7 @@ bot.hears('⚙️ Admin Panel', async (ctx) => {
     }
 });
 
-bot.hears('🧾 Riwayat Transaksi', async (ctx) => {
-    try {
-        const userId = ctx.from.id.toString();
-        const userPaidOrders = await Order.find({ "customerInfo.telegramUserId": userId, status: 'PAID' }).lean();
-        if (userPaidOrders.length === 0) {
-            return ctx.reply('Anda belum memiliki riwayat transaksi yang berhasil.');
-        }
-        const purchaseSummary = {};
-        userPaidOrders.forEach(order => {
-            const key = `${order.productName} ${order.variantName}`;
-            purchaseSummary[key] = (purchaseSummary[key] || 0) + order.quantity;
-        });
-        let message = `📋 *RIWAYAT PEMBELIAN ANDA*\nTotal Transaksi Berhasil: ${userPaidOrders.length}\n────────────✧\n`;
-        Object.entries(purchaseSummary).forEach(([itemName, qty], index) => {
-            message += `${index + 1}. ${itemName} x ${qty}\n`;
-        });
-        message += `────────────✧`;
-        await ctx.reply(message, { parse_mode: 'Markdown' });
-    } catch (error) {
-        console.error('Error fetching transaction history:', error);
-        await ctx.reply('❌ Gagal mengambil riwayat transaksi.');
-    }
-});
+bot.hears('🧾 Riwayat Transaksi', showHistory);
 
 bot.hears(/^tambahproduk\s+(.+?)\s*\|\s*(.+?)\s*\|\s*(.+)$/, adminModule.adminMiddleware, async (ctx) => {
     try {
@@ -3216,7 +3158,12 @@ bot.command('preview', async (ctx) => {
         return ctx.reply(`👁️ *Preview Tampilan ke Customer*\n\n` + "```\n" + `PRODUK\n${formatted}` + "\n```", { parse_mode: 'Markdown' });
     }
     try {
-        const products = await Product.find().lean();
+        const products = await Product.aggregate([
+            { $match: { 'variants.stock.0': { $exists:true } } },
+            { $limit:1 },
+            { $project:{ name:1, variants:{ $map:{ input:'$variants', as:'v',
+                in:{ name:'$$v.name', stock:{ $slice:[{ $ifNull:['$$v.stock', []] }, 1] } } } } } },
+        ]);
         for (const product of products) {
             for (const variant of product.variants || []) {
                 const stock = variant.stock || [];
@@ -3380,7 +3327,7 @@ botRunner.start().catch(error => {
 function schedule(job, firstDelay, interval) {
     let running = false;
     const run = async () => {
-        if (running || shutdown.signal.aborted || !databaseReady()) return;
+        if (running || shutdown.signal.aborted || botRunner.mode === 'standby' || !databaseReady()) return;
         running = true;
         try { await job(); }
         catch (error) { console.error('[JOB]', job.name, error.name); }
@@ -3395,7 +3342,6 @@ connectWithRetry(async () => {
 }, shutdown.signal).then(() => {
     if (shutdown.signal.aborted) return;
     initialized = true;
-    if (botRunner.mode === 'standby') return;
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
     schedule(sweepPakasirOrders, 5000, 60000);
