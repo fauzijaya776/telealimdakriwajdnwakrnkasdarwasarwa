@@ -19,6 +19,8 @@ const moment = require('moment-timezone');
 
 // Impor modul lokal
 const { connectDB, User, Product, Order, Settings, slimPaymentDetails } = require('./db');
+const { createOrders, terminal } = require('./order_recovery');
+const orderStore = createOrders({ connection: mongoose.connection, Order, Product, User });
 const dana = require('./qris_dana');
 const tokopay = require('./qris_tokopay');
 const qrin = require('./qris_qrin');
@@ -70,8 +72,8 @@ const databaseReady = () => mongoose.connection.readyState === 1;
 const app = express();
 const bot = new Telegraf(process.env.BOT_TOKEN);
 protectTelegram(bot.telegram);
-const botRunner = require('./bot_runner')(bot);
 const dispatcher = createDispatcher((error, ctx) => bot.handleError(error, ctx));
+const botRunner = require('./bot_runner')(bot, dispatcher);
 const broadcasts = new Map();
 
 bot.use((ctx, next) => {
@@ -179,9 +181,7 @@ function formatItemsForFile(items) {
 // =============================================================
 // KEBIJAKAN RETENSI DATA (MongoDB Atlas M0 hanya 512MB)
 // =============================================================
-// Order yang tidak jadi dibayar (PENDING/EXPIRED/CANCELLED/FAILED) dihapus
-// otomatis oleh TTL index MongoDB setelah sekian jam. Invoice hanya hidup
-// 3 menit, jadi 24 jam sudah sangat longgar.
+// Hanya order dengan status akhir yang dapat dihapus.
 const JUNK_ORDER_TTL_HOURS = parseInt(process.env.JUNK_ORDER_TTL_HOURS || '24', 10);
 // Isi akun (reservedItems) pada order LUNAS dikosongkan setelah sekian hari.
 // Order-nya tetap ada, jadi statistik & Riwayat Transaksi tidak terpengaruh.
@@ -189,64 +189,17 @@ const PAID_ITEMS_RETENTION_DAYS = parseInt(process.env.PAID_ITEMS_RETENTION_DAYS
 // Seberapa sering job pembersihan berjalan di dalam bot.
 const MAINTENANCE_INTERVAL_HOURS = 6;
 
-function junkOrderExpiry() {
-    return new Date(Date.now() + JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000);
-}
-// QRIS Pakasir tetap bisa dibayar ±24 jam -> order Pakasir disimpan minimal 26 jam
-// supaya pembayaran telat masih bisa dicocokkan & akunnya dikirim.
 const PAKASIR_KEEP_HOURS = Math.max(JUNK_ORDER_TTL_HOURS, 26);
-function pakasirOrderExpiry() {
-    return new Date(Date.now() + PAKASIR_KEEP_HOURS * 60 * 60 * 1000);
-}
 
 // Pembersihan berkala: TTL index sudah menangani penghapusan order sampah,
 // job ini menangani hal yang tidak bisa dilakukan TTL (mengosongkan field)
 // plus jaring pengaman kalau TTL index belum sempat terbentuk.
 async function runStorageMaintenance() {
     try {
-        // 0. PEMULIHAN STOK NYANGKUT.
-        // Kalau bot mati/restart di tengah pembayaran, order tetap PENDING dan
-        // stoknya tertinggal di reserved_stock selamanya (stok "hilang").
-        // Order yang masih PENDING > 1 jam pasti sudah gagal (invoice cuma 3
-        // menit), jadi stoknya aman dikembalikan.
-        const strandedCutoff = new Date(Date.now() - 60 * 60 * 1000);
-        const stranded = await Order.find({
-            status: 'PENDING',
-            createdAt: { $lt: strandedCutoff },
-            reservedItems: { $exists: true, $ne: [] }
-        }).lean();
-
-        let restored = 0;
-        for (const order of stranded) {
-            try {
-                // KLAIM dulu (PENDING -> EXPIRED secara atomik), baru kembalikan stok.
-                // Kalau order keburu dibayar/diproses, klaim gagal & stok tidak disentuh
-                // (mencegah akun terkirim ke pembeli SEKALIGUS balik ke stok).
-                const claimed = await Order.findOneAndUpdate(
-                    { _id: order._id, status: 'PENDING' },
-                    { $set: { status: 'EXPIRED' } }
-                );
-                if (!claimed) continue;
-                restored += 1;
-                await Product.updateOne(
-                    { id: order.productId, 'variants.slug': order.variantSlug },
-                    {
-                        $push: { 'variants.$.stock': { $each: order.reservedItems } },
-                        $pull: { 'variants.$.reserved_stock': { $in: order.reservedItems } }
-                    }
-                );
-            } catch (itemError) {
-                console.error(`Gagal memulihkan stok order ${order.orderId}:`, itemError.message);
-            }
-        }
-        if (restored > 0) {
-            console.log(`♻️  Maintenance: stok dari ${restored} order nyangkut dikembalikan.`);
-        }
-
         const junkCutoff = new Date(Date.now() - JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000);
         const pakasirCutoff = new Date(Date.now() - PAKASIR_KEEP_HOURS * 60 * 60 * 1000);
         const deleted = await Order.deleteMany({
-            status: { $ne: 'PAID' },
+            status: { $in: ['CANCELLED', 'EXPIRED', 'FAILED'] },
             createdAt: { $lt: junkCutoff },
             // order Pakasir ditahan lebih lama (pembayaran telat masih mungkin masuk)
             $or: [{ paymentGateway: { $ne: 'pakasir' } }, { createdAt: { $lt: pakasirCutoff } }],
@@ -255,7 +208,7 @@ async function runStorageMaintenance() {
         const stripCutoff = new Date(Date.now() - PAID_ITEMS_RETENTION_DAYS * 24 * 60 * 60 * 1000);
         const stripped = await Order.updateMany(
             {
-                status: 'PAID',
+                status: 'PAID', delivered: true,
                 createdAt: { $lt: stripCutoff },
                 $or: [
                     { reservedItems: { $exists: true, $ne: [] } },
@@ -320,14 +273,6 @@ function ownerIdList() {
     return (process.env.OWNER_ID || '').split(',').map((id) => id.trim()).filter(Boolean);
 }
 
-async function markOrderDelivered(orderId) {
-    try {
-        await Order.updateOne({ orderId }, { $set: { delivered: true, deliveredAt: new Date() } });
-    } catch (e) {
-        console.error(`[DELIVERY] Gagal set delivered utk ${orderId}:`, e.message);
-    }
-}
-
 // Notifikasi ke OWNER tiap ada order yang berhasil dibayar:
 // berisi User ID pembeli, produk, jumlah, dan harga. Dikirim ke DM owner
 // (OWNER_ID), terpisah dari notifikasi grup (GROUP_NOTIF_ID).
@@ -382,24 +327,27 @@ async function alertOwnerDeliveryFailed(order, reason) {
         `Jumlah: ${order.quantity}x`,
         `Sebab: ${escapeMd(reason)}`,
         '',
-        `Kirim manual akun di file berikut, lalu jalankan \`/resend ${order.orderId}\`.`,
+        `Periksa chat pembeli. Jika belum diterima, gunakan \`/resend ${order.orderId}\`. Jika sudah diterima, gunakan \`/tandaikirim ${order.orderId}\`.`,
     ].join('\n');
     const fileContent = formatItemsForFile(order.reservedItems || []);
+    let received = false;
     for (const o of owners) {
         await bot.telegram.sendMessage(o, head, { parse_mode: 'Markdown' })
-            .catch(() => bot.telegram.sendMessage(o, head.replace(/\\([_*`\[])/g, '$1').replace(/[*`]/g, '')).catch(() => {}));
+            .catch(() => bot.telegram.sendMessage(o, head.replace(/\\([_*`\[])/g, '$1').replace(/[*`]/g, ''))).then(() => { received = true; }, () => {});
         await bot.telegram.sendDocument(
             o,
             { source: Buffer.from(fileContent || '(kosong)', 'utf-8'), filename: `BELUM_TERKIRIM_${order.orderId}.txt` },
             { caption: `Akun order ${order.orderId} (belum terkirim ke customer)` }
-        ).catch(() => {});
+        ).then(() => { received = true; }, () => {});
     }
+    return received;
 }
 
 async function sendMessageWithFallback(chatId, markdownMsg) {
     try {
         await bot.telegram.sendMessage(chatId, markdownMsg, { parse_mode: 'Markdown' });
     } catch (e) {
+        if (!/parse entities/i.test(e.description || e.message || '')) throw e;
         console.warn(`[DELIVERY] Markdown gagal (${e.message}), coba teks biasa...`);
         // PENTING: isi akun (email/password) TIDAK BOLEH diubah. Dulu karakter _ * ` dihapus
         // sehingga "john_doe@gmail.com" terkirim jadi "johndoe@gmail.com". Sekarang hanya
@@ -409,10 +357,12 @@ async function sendMessageWithFallback(chatId, markdownMsg) {
     }
 }
 
-async function deliverAccountsToCustomer(order, methodLabel) {
+async function deliverAccountsToCustomer(candidate, methodLabel, manual = false) {
+    const order = await orderStore.claim(candidate.orderId, manual);
+    if (!order) return false;
     const chatId = order.customerInfo?.telegramUserId;
-    if (!chatId) {
-        await alertOwnerDeliveryFailed(order, 'telegramUserId customer kosong');
+    if (!chatId || order.reservedItems.length !== order.quantity) {
+        await Order.updateOne({ _id: order._id }, { $set: { deliveryState: 'REVIEW' } });
         return false;
     }
 
@@ -452,7 +402,8 @@ async function deliverAccountsToCustomer(order, methodLabel) {
         }
 
         const wasFirstDelivery = !order.delivered;
-        await markOrderDelivered(order.orderId);
+        await Order.updateOne({ _id: order._id, deliveryState: 'SENDING' },
+            { $set: { delivered: true, deliveredAt: new Date(), deliveryState: 'DELIVERED' } });
         // Notif grup + owner + testimoni channel hanya saat pengiriman PERTAMA (bukan saat /resend).
         if (wasFirstDelivery) {
             if (GROUP_NOTIF_ID) await sendAdminNotification(bot, order).catch(() => {});
@@ -464,40 +415,24 @@ async function deliverAccountsToCustomer(order, methodLabel) {
         return true;
     } catch (err) {
         console.error(`[DELIVERY] GAGAL kirim akun order ${order.orderId}:`, err.message);
-        await alertOwnerDeliveryFailed(order, err.message || String(err));
+        await Order.updateOne({ _id: order._id, deliveryState: 'SENDING' },
+            { $set: { deliveryState: 'REVIEW' } });
         return false;
     }
 }
 
-async function handlePaymentCreationError(productId, variantSlug, reservedItems, internalOrderId) {
-    // Dipanggil jika pembuatan invoice gagal SETELAH stok berhasil dicadangkan.
-    if (!reservedItems || reservedItems.length === 0) return;
-    console.log(`[RECOVERY] Error saat membuat invoice untuk order ${internalOrderId}. Mengembalikan ${reservedItems.length} item stok.`);
-    try {
-        // 1. Tandai GAGAL dulu (hanya kalau masih PENDING). Kalau order ternyata sudah
-        //    dibayar/diproses, stok TIDAK dikembalikan (mencegah akun dijual dua kali).
-        const orderQuery = { $or: [{ orderId: internalOrderId }, { internalRefId: internalOrderId }] };
-        const claimed = await Order.findOneAndUpdate({ ...orderQuery, status: 'PENDING' }, { $set: { status: 'FAILED' } });
-        if (!claimed && await Order.exists(orderQuery)) {
-            console.warn(`[RECOVERY] Order ${internalOrderId} sudah tidak PENDING — stok tidak dikembalikan.`);
-            return;
-        }
-        // 2. Kembalikan stok yang dicadangkan ke stok utama
-        await Product.updateOne(
-            { id: productId, "variants.slug": variantSlug },
-            {
-                $pull: { "variants.$.reserved_stock": { $in: reservedItems } },
-                $push: { "variants.$.stock": { $each: reservedItems } }
-            }
-        );
-        console.log(`[RECOVERY] Stok untuk order ${internalOrderId} berhasil dikembalikan.`);
-    } catch (recoveryError) {
-        console.error(`[FATAL RECOVERY ERROR] Gagal mengembalikan stok untuk order ${internalOrderId}:`, recoveryError);
-        for (const id of ownerIdList()) {
-            await bot.telegram.sendMessage(id, `🚨 Gagal mengembalikan stok order ${internalOrderId}: ${recoveryError.message}\nCek reserved_stock produk ${productId}/${variantSlug}.`).catch(() => {});
-        }
+async function flagInvoiceProblem(internalOrderId, missingTxn = false) {
+    const pending = await Order.findOneAndUpdate({
+        paymentReviewAt: null, ...(missingTxn ? { pakasirTxnId: null } : {}),
+        $or: [{ orderId: internalOrderId }, { internalRefId: internalOrderId }], status: 'PENDING'
+    }, { $set: { paymentReviewAt: new Date() }, $unset: { expiresAt: '' } });
+    if (!pending) return;
+    for (const owner of ownerIdList()) {
+        await bot.telegram.sendMessage(owner, 'Verifikasi invoice ' + internalOrderId +
+            ' di dashboard. Stok ditahan sampai status pembayaran jelas.').catch(() => {});
     }
 }
+
 // =================================================================
 // BAGIAN A: KODE ADMIN PANEL (DARI app.js)
 // =================================================================
@@ -900,24 +835,25 @@ app.post('/broadcast/send', authMiddleware, upload.single('image_file'), async (
         // Memakai mesin broadcast yang sama dengan bot: ada jeda antar kirim
         // (anti 429), fallback teks biasa kalau Markdown rusak, dan daftar
         // stok + tombol beli otomatis ikut terkirim.
-        const result = await runBroadcast(bot.telegram, {
+        const result = await runBroadcast({
             text: content,
             photo,
             attachStock: true
         });
 
-        if (req.file) {
-            await fs.unlink(req.file.path).catch(() => {});
-        }
+        if (!result) return res.redirect('/broadcast?success=Broadcast akan dilanjutkan otomatis.');
 
         let summary = `Broadcast terkirim ke ${result.success} dari ${result.total} user.`;
         summary += ` Memblokir bot: ${result.blocked}. Gagal lain: ${result.failed}.`;
+        if (result.uncertain) summary += ' Belum terkonfirmasi: ' + result.uncertain + '.';
         if (result.stockAttached) summary += ' Daftar stok + tombol beli ikut terkirim.';
         if (result.markdownDisabled) summary += ' (Markdown tidak valid, dikirim sebagai teks biasa.)';
         res.redirect(`/broadcast?success=${encodeURIComponent(summary)}`);
     } catch (error) {
         console.error('Broadcast error:', error);
-        res.redirect(`/broadcast?error=An error occurred during broadcast.`);
+        res.redirect('/broadcast?error=Periksa status broadcast sebelum mengirim ulang.');
+    } finally {
+        if (req.file) await fs.unlink(req.file.path).catch(() => {});
     }
 });
 
@@ -1360,7 +1296,7 @@ async function sendWithRetry(chatId, sendFn, state) {
 
 // Jalankan broadcast ke semua user, lengkap dengan daftar stok + tombol beli.
 // Mengembalikan ringkasan; TIDAK pernah melempar error ke pemanggil.
-async function runBroadcast(telegram, options) {
+async function runBroadcast(options) {
     const opts = options || {};
     const text = opts.text || '';
     const photo = opts.photo || null;
@@ -1391,63 +1327,71 @@ async function runBroadcast(telegram, options) {
     const canCombine = !photo && combined !== null && combined.length <= TELEGRAM_TEXT_LIMIT - 96;
 
     const users = await User.find({ id: { $exists: true, $ne: null } }, 'id').lean();
-    const userIds = users.map((u) => u.id).filter(Boolean);
+    const userIds = [...new Set(users.map(u => u.id).filter(Boolean))];
     result.total = userIds.length;
 
-    const state = { useMarkdown: true, markdownDisabled: false };
+    result.uncertain = 0;
+    return broadcastJobs.start({
+        users: userIds, text, stockMessage, stockKeyboard, canCombine, result,
+        image: photo?.source ? await fs.readFile(photo.source) : null,
+        photo: typeof photo === 'string' ? photo : null,
+        statusChat: opts.statusChat, statusMessage: opts.statusMessage,
+    }, onProgress);
+}
 
-    for (let i = 0; i < userIds.length; i++) {
-        const chatId = userIds[i];
-        let delivered = false;
-        let blocked = false;
+const broadcastJobs = require('./broadcast_jobs')({
+    collection: () => mongoose.connection.collection('alim_broadcast_jobs'),
+    signal: shutdown.signal, delay: BROADCAST_DELAY_MS,
+    send: sendBroadcastRecipient,
+    report: async (job, result) => {
+        const summary = formatBroadcastSummary(result);
+        await bot.telegram.editMessageText(job.statusChat, job.statusMessage, null, summary, { parse_mode: 'Markdown' })
+            .catch(() => bot.telegram.sendMessage(job.statusChat, summary, { parse_mode: 'Markdown' }));
+    },
+});
 
-        // --- Pesan utama ---
-        if (photo) {
-            const caption = text.length > TELEGRAM_CAPTION_LIMIT
-                ? text.slice(0, TELEGRAM_CAPTION_LIMIT - 1)
-                : text;
-            const outcome = await sendWithRetry(chatId, (useMarkdown) =>
-                telegram.sendPhoto(chatId, photo, useMarkdown
-                    ? { caption, parse_mode: 'Markdown' }
-                    : { caption: toPlainText(caption) }), state);
-            delivered = outcome.ok;
-            blocked = !!outcome.blocked;
-        } else {
-            const body = canCombine ? combined : text;
-            const extra = (canCombine && stockKeyboard)
-                ? { reply_markup: stockKeyboard.reply_markup }
-                : {};
-            const outcome = await sendWithRetry(chatId, (useMarkdown) =>
-                telegram.sendMessage(chatId, useMarkdown ? body : toPlainText(body), useMarkdown
-                    ? Object.assign({ parse_mode: 'Markdown' }, extra)
-                    : Object.assign({}, extra)), state);
-            delivered = outcome.ok;
-            blocked = !!outcome.blocked;
-        }
+async function sendBroadcastRecipient(chatId, job, photo) {
+    const { text, stockMessage, stockKeyboard, canCombine, result } = job;
+    const telegram = bot.telegram;
+    const combined = canCombine ? text + '\n\n' + stockMessage : null;
+    const state = { useMarkdown: !result.markdownDisabled, markdownDisabled: result.markdownDisabled };
+    let delivered = false;
+    let blocked = false;
+    // --- Pesan utama ---
+    if (photo) {
+        const caption = text.length > TELEGRAM_CAPTION_LIMIT
+            ? text.slice(0, TELEGRAM_CAPTION_LIMIT - 1)
+            : text;
+        const outcome = await sendWithRetry(chatId, (useMarkdown) =>
+            telegram.sendPhoto(chatId, photo, useMarkdown
+                ? { caption, parse_mode: 'Markdown' }
+                : { caption: toPlainText(caption) }), state);
+        delivered = outcome.ok;
+        blocked = !!outcome.blocked;
+    } else {
+        const body = canCombine ? combined : text;
+        const extra = (canCombine && stockKeyboard)
+            ? { reply_markup: stockKeyboard.reply_markup }
+            : {};
+        const outcome = await sendWithRetry(chatId, (useMarkdown) =>
+            telegram.sendMessage(chatId, useMarkdown ? body : toPlainText(body), useMarkdown
+                ? Object.assign({ parse_mode: 'Markdown' }, extra)
+                : Object.assign({}, extra)), state);
+        delivered = outcome.ok;
+        blocked = !!outcome.blocked;
+    }
 
-        // --- Daftar stok sebagai pesan kedua (kalau tidak muat digabung) ---
-        if (delivered && stockMessage && !canCombine) {
-            await broadcastSleep(BROADCAST_DELAY_MS);
-            await sendWithRetry(chatId, (useMarkdown) =>
-                telegram.sendMessage(chatId, useMarkdown ? stockMessage : toPlainText(stockMessage), useMarkdown
-                    ? { parse_mode: 'Markdown', reply_markup: stockKeyboard.reply_markup }
-                    : { reply_markup: stockKeyboard.reply_markup }), state);
-        }
-
-        if (delivered) result.success += 1;
-        else if (blocked) result.blocked += 1;
-        else result.failed += 1;
-
-        if (onProgress && (i + 1) % 50 === 0) {
-            try { await onProgress(i + 1, result); } catch (e) {}
-        }
-
-        // Jeda antar user: inilah yang mencegah 429.
-        if (i < userIds.length - 1) await broadcastSleep(BROADCAST_DELAY_MS);
+    // --- Daftar stok sebagai pesan kedua (kalau tidak muat digabung) ---
+    if (delivered && stockMessage && !canCombine) {
+        await broadcastSleep(BROADCAST_DELAY_MS);
+        await sendWithRetry(chatId, (useMarkdown) =>
+            telegram.sendMessage(chatId, useMarkdown ? stockMessage : toPlainText(stockMessage), useMarkdown
+                ? { parse_mode: 'Markdown', reply_markup: stockKeyboard.reply_markup }
+                : { reply_markup: stockKeyboard.reply_markup }), state);
     }
 
     result.markdownDisabled = state.markdownDisabled;
-    return result;
+    return { ok: delivered, blocked };
 }
 
 function formatBroadcastSummary(result) {
@@ -1456,6 +1400,7 @@ function formatBroadcastSummary(result) {
         `🚫 Memblokir bot / akun hilang: ${result.blocked} pengguna\n` +
         `❌ Gagal lain: ${result.failed} pengguna\n` +
         `👥 Total user: ${result.total}`;
+    if (result.uncertain) summary += `\n⚠️ Belum terkonfirmasi setelah restart: ${result.uncertain}`;
     if (result.stockAttached) {
         summary += `\n\n📦 Daftar stok + tombol beli ikut terkirim.`;
     }
@@ -1982,7 +1927,6 @@ bot.action(/^dana_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             orderId: internalOrderId,
             amount: finalAmount,
             status: "PENDING",
-            expiresAt: junkOrderExpiry(),
             productId, variantSlug, quantity, reservedItems,
             productName: product.name,
             variantName: variant.name,
@@ -2016,56 +1960,16 @@ bot.action(/^dana_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             }
         };
         
-        const handleExpiry = async () => {
+        const check = async () => {
             if (isHandled) return;
-            isHandled = true;
-            stopPolling();
-
-            await Product.updateOne(
-                { id: productId, "variants.slug": variantSlug },
-                {
-                    $push: { "variants.$.stock": { $each: reservedItems } },
-                    $pull: { "variants.$.reserved_stock": { $in: reservedItems } }
-                }
-            );
-            await Order.updateOne({ orderId: internalOrderId, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
-            
-            await bot.telegram.deleteMessage(ctx.chat.id, qrPhotoMsg.message_id).catch(() => {});
-            await bot.telegram.sendMessage(ctx.from.id, `📜 *Tagihan DANA Kadaluarsa* untuk ID \`${internalOrderId}\``, { parse_mode: 'Markdown' });
+            const result = await checkLegacyPayment(internalOrderId, 'dana');
+            if (result) { isHandled = true; stopPolling(); }
         };
-        
-        const timeoutId = setTimeout(handleExpiry, pollDuration);
-
-        const pollingId = setInterval(async () => {
-            if (isHandled) return;
-            try {
-                const statusResult = await dana.checkDanaPaymentStatus(internalOrderId);
-
-                if (statusResult?.status?.toLowerCase() === "success") {
-                    isHandled = true;
-                    stopPolling();
-
-                    const order = await Order.findOneAndUpdate(
-                        { orderId: internalOrderId, status: 'PENDING' },
-                        {
-                            $set: { status: 'PAID', paidAt: new Date(), paymentDetails: slimPaymentDetails(statusResult) },
-                            $unset: { expiresAt: '' }
-                        },
-                        { new: true }
-                    );
-
-                    if (order) {
-                        await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } });
-                        await User.updateOne({ id: order.customerInfo.telegramUserId }, { $inc: { totalSpent: order.amount } });
-
-                        // Kirim akun via helper tahan-banting (fallback + lapor owner bila gagal).
-                        await deliverAccountsToCustomer(order, 'DANA');
-                    }
-                }
-            } catch (pollError) {
-                console.error('[DANA] poll error:', pollError.message);
-            }
-        }, pollInterval);
+        const timeoutId = setTimeout(() => {
+            stopPolling();
+            check().catch(err => console.error('[DANA]', err.message));
+        }, pollDuration);
+        const pollingId = setInterval(() => check().catch(err => console.error('[DANA]', err.message)), pollInterval);
 
         paymentSessions.set(internalOrderId, { pollingId, timeoutId, qrPhotoMsgId: qrPhotoMsg.message_id });
 
@@ -2078,7 +1982,7 @@ bot.action(/^dana_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             await session.abortTransaction();
         } else {
             // Jika error terjadi SETELAH commit, jalankan recovery stok manual
-            await handlePaymentCreationError(productId, variantSlug, reservedItems, internalOrderId);
+            if (reservedItems.length) await flagInvoiceProblem(internalOrderId);
         }
 
         if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
@@ -2130,7 +2034,6 @@ bot.action(/^qris_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             internalRefId: internalOrderId,
             amount: payment.amount,
             status: "PENDING",
-            expiresAt: junkOrderExpiry(),
             ...orderDetails,
             customerInfo,
             paymentGateway: "linkqu",
@@ -2161,54 +2064,16 @@ bot.action(/^qris_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         };
         
         // REVISI: Fungsi handleExpiry sekarang menggunakan Mongoose
-        const handleExpiry = async () => {
+        const check = async () => {
             if (isHandled) return;
-            isHandled = true;
-            stopPolling();
-
-            // Kembalikan stok yang dicadangkan secara atomik
-            await Product.updateOne(
-                { id: productId, "variants.slug": variantSlug },
-                {
-                    $push: { "variants.$.stock": { $each: reservedItems } },
-                    $pull: { "variants.$.reserved_stock": { $in: reservedItems } }
-                }
-            );
-            // Update status pesanan
-            await Order.updateOne({ orderId: payment.realOrderId, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
-            
-            await bot.telegram.deleteMessage(ctx.chat.id, qrPhotoMsg.message_id).catch(() => {});
-            const expiryMessage = `📜 *Tagihan Kadaluarsa*\n\nTagihan untuk ID \`${payment.realOrderId}\` telah kadaluarsa.`;
-            await bot.telegram.sendMessage(ctx.from.id, expiryMessage, { parse_mode: 'Markdown' });
+            const result = await checkLegacyPayment(payment.realOrderId, 'linkqu');
+            if (result) { isHandled = true; stopPolling(); }
         };
-        
-        const timeoutId = setTimeout(handleExpiry, pollDuration);
-
-        const pollingId = setInterval(async () => {
-            if (isHandled) return;
-            try {
-                const statusResult = await linkqu.checkPaymentStatus(payment.realOrderId);
-
-                if (statusResult.status === "PAID") {
-                    isHandled = true;
-                    stopPolling();
-                    const order = statusResult.order;
-                    
-                    await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } });
-                    await User.updateOne({ id: order.customerInfo.telegramUserId }, { $inc: { totalSpent: order.amount } });
-                    
-                    // Kirim akun via helper tahan-banting (fallback + lapor owner bila gagal).
-                    await deliverAccountsToCustomer(order, 'QRIS');
-
-                } else if (statusResult.status === "EXPIRED" || statusResult.status === "FAILED") {
-                    await handleExpiry();
-                }
-            } catch (pollError) {
-                console.error("Error saat polling Linkqu:", pollError);
-                isHandled = true;
-                stopPolling();
-            }
-        }, pollInterval);
+        const timeoutId = setTimeout(() => {
+            stopPolling();
+            check().catch(err => console.error('[LINKQU]', err.message));
+        }, pollDuration);
+        const pollingId = setInterval(() => check().catch(err => console.error('[LINKQU]', err.message)), pollInterval);
 
         paymentSessions.set(payment.realOrderId, { pollingId, timeoutId, qrPhotoMsgId: qrPhotoMsg.message_id });
 
@@ -2221,7 +2086,7 @@ bot.action(/^qris_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             await session.abortTransaction();
         } else {
             // Jika error terjadi SETELAH commit, jalankan recovery stok manual
-            await handlePaymentCreationError(productId, variantSlug, reservedItems, internalOrderId);
+            if (reservedItems.length) await flagInvoiceProblem(internalOrderId);
         }
 
         if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
@@ -2288,14 +2153,12 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
 
         // Simpan reservasi stok + order DULU (transaksi DB singkat), baru panggil Pakasir
         // di LUAR transaksi. Dengan begitu pembeli lain tidak kena "write conflict" saat
-        // server Pakasir lambat. Kalau Pakasir gagal, stok dikembalikan oleh
-        // handlePaymentCreationError (order ditandai FAILED).
+        // server Pakasir lambat. Kegagalan yang ambigu harus diverifikasi.
         await new Order({
             orderId: internalOrderId,
             internalRefId: internalOrderId,
             amount: totalHarga,           // nominal dasar (diterima merchant) -> statistik
             status: "PENDING",
-            expiresAt: pakasirOrderExpiry(),
             productId, variantSlug, productName: product.name, variantName: variant.name, quantity, reservedItems,
             customerInfo: { telegramUserId: ctx.from.id.toString(), first_name: ctx.from.first_name },
             paymentGateway: "pakasir",
@@ -2345,7 +2208,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         await Order.updateOne({ orderId: internalOrderId }, { $set: { qrMsgId: qrPhotoMsg.message_id } }).catch(() => {});
 
         // ===== KONFIRMASI VIA POLLING =====
-        // Cadangan: sweepPakasirOrders() mengecek ulang tiap 2 menit (restart / bayar telat).
+        // Cadangan: sweepPakasirOrders() mengecek ulang tiap menit (restart / bayar telat).
         // AutoGoPay sudah memantau sendiri -> cukup tiap 10 detik, selama QRIS berlaku (±15 menit).
         let isHandled = false;       // timer sudah dihentikan (lunas / kedaluwarsa)
         let polling = false;         // cegah request cek status menumpuk
@@ -2365,8 +2228,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         // diproses sebagai pembayaran telat.
         const onPaid = async () => {
             try {
-                const r = await fulfillPakasirPaidOrder(payment.displayOrderId);
-                if (!r.ok && r.reason === 'not_pending') await fulfillLatePakasirOrder(payment.displayOrderId);
+                await fulfillPayment(payment.displayOrderId, 'pakasir');
             } finally {
                 // Walau terjadi error DB, timer dihentikan & sesi dilepas -> sweeper 2 menitan
                 // yang akan mencoba lagi (order tidak "nyangkut" dipantau polling mati).
@@ -2380,8 +2242,13 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             isHandled = true;
             finish();
             // Cek terakhir ke Pakasir: jangan batalkan order yang ternyata sudah dibayar.
-            if (await pakasirStatusOf(payment.txnId) === 'completed') { await onPaid(); return; }
-            const expired = await expirePakasirOrder(payment.displayOrderId);
+            const status = await pakasirStatusOf(payment.txnId, payment.amount);
+            if (status === 'completed') return onPaid();
+            if (!terminal.has(status)) {
+                await ctx.reply('Pembayaran masih diperiksa. Jangan bayar ulang.').catch(() => {});
+                return;
+            }
+            const expired = await orderStore.release(payment.displayOrderId, 'pakasir', status);
             if (!expired) return; // sudah dibayar / diproses
             await bot.telegram.deleteMessage(ctx.chat.id, qrPhotoMsg.message_id).catch(() => {});
             await bot.telegram.sendMessage(ctx.from.id, `📜 *Tagihan Kadaluarsa*\n\nTagihan untuk ID \`${payment.displayOrderId}\` telah kadaluarsa.\nJika Anda terlanjur membayar, tenang — akun tetap dikirim otomatis begitu pembayaran terdeteksi.`, { parse_mode: 'Markdown' }).catch(() => {});
@@ -2392,7 +2259,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             if (Date.now() - startedAt > pollDuration) { await handleExpiry(); return; }
             polling = true;
             try {
-                if (await pakasirStatusOf(payment.txnId) === 'completed') {
+                if (await pakasirStatusOf(payment.txnId, payment.amount) === 'completed') {
                     // Tetap diproses walau timer kedaluwarsa jalan bersamaan: fungsi pemenuhan
                     // bersifat atomik, jadi akun tidak mungkin terkirim dua kali.
                     isHandled = true;
@@ -2405,8 +2272,8 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             }
         };
 
-        const pollingId = setInterval(pollOnce, pollInterval);
-        const timeoutId = setTimeout(handleExpiry, pollDuration);
+        const pollingId = setInterval(() => pollOnce().catch(err => console.error('[QRIS]', err.message)), pollInterval);
+        const timeoutId = setTimeout(() => handleExpiry().catch(err => console.error('[QRIS]', err.message)), pollDuration);
         paymentSessions.set(payment.displayOrderId, {
             pollingId, timeoutId,
             qrPhotoMsgId: qrPhotoMsg.message_id,
@@ -2419,13 +2286,13 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         if (!transactionCommitted) {
             await session.abortTransaction().catch(() => {});
         } else {
-            await handlePaymentCreationError(productId, variantSlug, reservedItems, internalOrderId);
+            if (reservedItems.length) await flagInvoiceProblem(internalOrderId);
         }
         const stokHabis = !!(error && error.message === 'Maaf, stok tidak mencukupi.');
         if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
         await ctx.reply(stokHabis
             ? '❌ Maaf, stok tidak mencukupi (baru saja habis dibeli). Silakan kurangi jumlah atau coba lagi nanti.'
-            : '❌ Maaf, terjadi kesalahan internal saat membuat invoice. Silakan coba lagi nanti.').catch(() => {});
+            : transactionCommitted ? 'Invoice perlu diperiksa admin. Jangan membayar ulang.' : 'Invoice belum berhasil dibuat.').catch(() => {});
         if (!stokHabis) {
             const detail = (error && error.message) ? error.message : String(error);
             for (const ownerId of ownerIdList()) {
@@ -2437,346 +2304,142 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
     }
 });
 
-// ===== Pemenuhan order Pakasir yang sudah dibayar (dipanggil polling / reconcile) =====
-async function fulfillPakasirPaidOrder(orderId) {
-    // Idempoten: hanya proses order yang MASIH PENDING (aman thd polling + webhook + sweeper).
-    const order = await Order.findOneAndUpdate(
-        { orderId: orderId, status: 'PENDING' },
-        { $set: { status: 'PAID', paidAt: new Date() }, $unset: { expiresAt: "" } },
-        { new: true }
-    );
+function stopPayment(orderId) {
+    const session = paymentSessions.get(orderId);
+    if (!session) return;
+    clearInterval(session.pollingId);
+    clearTimeout(session.timeoutId);
+    paymentSessions.delete(orderId);
+}
+
+async function fulfillPayment(orderId, gateway, details) {
+    const order = await orderStore.settle(orderId, gateway, details);
     if (!order) {
-        const existing = await Order.findOne({ orderId: orderId }).lean();
-        if (existing && existing.status === 'PAID') return { ok: false, reason: 'already_paid' };
-        return { ok: false, reason: 'not_pending' };
+        const paid = await Order.exists({ orderId, paymentGateway: gateway, status: 'PAID' });
+        return { ok: false, reason: paid ? 'already_paid' : 'not_pending' };
     }
-
-    const sess = paymentSessions.get(orderId);
-    if (sess) {
-        clearInterval(sess.pollingId);
-        clearTimeout(sess.timeoutId);
-        paymentSessions.delete(orderId);
-        if (sess.chatId && sess.qrPhotoMsgId) {
-            await bot.telegram.deleteMessage(sess.chatId, sess.qrPhotoMsgId).catch(() => {});
-        }
-    } else if (order.qrMsgId && order.customerInfo && order.customerInfo.telegramUserId) {
-        // sesi polling sudah tidak ada (mis. dibayar saat bot restart) -> hapus QR lewat id tersimpan
-        await bot.telegram.deleteMessage(order.customerInfo.telegramUserId, order.qrMsgId).catch(() => {});
+    stopPayment(orderId);
+    const buyer = order.customerInfo?.telegramUserId;
+    if (buyer && order.qrMsgId) bot.telegram.deleteMessage(buyer, order.qrMsgId).catch(() => {});
+    if (order.deliveryState === 'READY') {
+        await deliverAccountsToCustomer(order, gateway === 'dana' ? 'DANA' : 'QRIS');
+    } else if (buyer) {
+        await bot.telegram.sendMessage(buyer, 'Pembayaran diterima. Admin sedang memeriksa stok pesanan ' + orderId + '.').catch(() => {});
     }
-
-    await Product.updateOne(
-        { id: order.productId, "variants.slug": order.variantSlug },
-        { $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }
-    );
-    await User.updateOne({ id: order.customerInfo.telegramUserId }, { $inc: { totalSpent: order.amount } });
-
-    // Kirim akun via helper tahan-banting (fallback teks biasa + lapor owner bila gagal).
-    await deliverAccountsToCustomer(order, 'QRIS');
     return { ok: true };
 }
 
-// =================================================================
-// PEMBAYARAN TELAT / RESTART (Pakasir)
-// QRIS Pakasir v2 tetap bisa dibayar sampai ±24 jam walau invoice di bot sudah
-// "kedaluwarsa" 5 menit / dibatalkan pembeli. Supaya uang pembeli tidak hilang:
-//   * sebelum order dibatalkan/kedaluwarsa, status dicek dulu ke Pakasir;
-//   * sweepPakasirOrders() tiap 2 menit mengecek ulang order Pakasir 24 jam
-//     terakhir (PENDING/EXPIRED/CANCELLED/FAILED) — juga menutup celah restart;
-//   * order yang ternyata dibayar telat -> akun dikirim OTOMATIS
-//     (akun lama bila masih ada di stok, kalau tidak ambil akun baru);
-//     kalau stok habis -> owner & pembeli diberi tahu (kirim manual).
-// =================================================================
-async function pakasirStatusOf(txnId) {
+async function pakasirStatusOf(txnId, amount) {
     if (!txnId) return null;
     try {
-        const res = await qrisGw.checkPaymentStatus(txnId); // AutoGoPay (agp:) atau Pakasir
-        const s = String((res && res.status) || '').toLowerCase();
-        return s || null; // null = gagal cek (jaringan / rate limit)
-    } catch (e) {
-        return null;
-    }
+        const result = await qrisGw.checkPaymentStatus(txnId);
+        if (!result || (result.txn_id && String(result.txn_id) !== String(txnId))) return null;
+        if (result.amount != null && Number(result.amount) !== Number(amount)) return null;
+        return String(result.status || '').toLowerCase() || null;
+    } catch { return null; }
 }
 
-// PENDING -> EXPIRED secara atomik, BARU stok dikembalikan (tidak mungkin dobel).
-async function expirePakasirOrder(orderId) {
-    const order = await Order.findOneAndUpdate(
-        { orderId, status: 'PENDING' },
-        { $set: { status: 'EXPIRED' } },
-        { new: true }
-    );
-    if (!order) return false;
-    if (order.qrMsgId && order.customerInfo && order.customerInfo.telegramUserId) {
-        await bot.telegram.deleteMessage(order.customerInfo.telegramUserId, order.qrMsgId).catch(() => {});
+async function checkLegacyPayment(orderId, gateway) {
+    const result = gateway === 'dana' ? await dana.checkDanaPaymentStatus(orderId) : await linkqu.checkPaymentStatus(orderId);
+    const status = String(result?.status || '').toLowerCase();
+    if (status === 'success' || status === 'paid') {
+        await fulfillPayment(orderId, gateway, slimPaymentDetails(result.details || result));
+        return true;
     }
-    if (order.reservedItems && order.reservedItems.length > 0) {
-        await Product.updateOne(
-            { id: order.productId, 'variants.slug': order.variantSlug },
-            {
-                $push: { 'variants.$.stock': { $each: order.reservedItems } },
-                $pull: { 'variants.$.reserved_stock': { $in: order.reservedItems } }
-            }
-        ).catch((e) => console.error(`[PAKASIR] gagal kembalikan stok ${orderId}:`, e.message));
-    }
+    if (!terminal.has(status)) return false;
+    await orderStore.release(orderId, gateway, status);
     return true;
 }
 
-// Ambil `qty` akun baru dari depan stok (transaksi) untuk pembayaran telat.
-async function takeFreshItems(productId, variantSlug, qty) {
-    const session = await mongoose.startSession();
-    let picked = null;
+async function notifyReview(order) {
+    const reason = order.reservedItems?.length ? 'Pengiriman belum pasti. Periksa chat pelanggan.' : 'Stok belum tersedia. Periksa pesanan secara manual.';
+    return alertOwnerDeliveryFailed(order, reason);
+}
+
+let delivering = false;
+async function recoverDeliveries() {
+    if (delivering) return;
+    delivering = true;
+    try { await orderStore.recover(deliverAccountsToCustomer, notifyReview); }
+    finally { delivering = false; }
+}
+
+let legacyRunning = false;
+async function recoverLegacy() {
+    if (legacyRunning) return;
+    legacyRunning = true;
     try {
-        await session.withTransaction(async () => {
-            picked = null;
-            const product = await Product.findOne({ id: productId }).session(session);
-            const variant = product && product.variants.find((v) => v.slug === variantSlug);
-            if (!variant || !Array.isArray(variant.stock) || variant.stock.length < qty) return;
-            picked = variant.stock.slice(0, qty);
-            variant.stock.splice(0, qty);
-            await product.save({ session });
-        });
-        return picked;
-    } catch (e) {
-        console.error('[PAKASIR] takeFreshItems error:', e.message);
-        return null;
-    } finally {
-        session.endSession();
-    }
+        const pending = await Order.find({ paymentGateway: { $in: ['dana', 'linkqu'] }, status: 'PENDING' })
+            .sort({ pakasirCheckedAt: 1 }).limit(10).lean();
+        for (const order of pending) {
+            if (paymentSessions.has(order.orderId)) continue;
+            await Order.updateOne({ _id: order._id }, { $set: { pakasirCheckedAt: new Date() } });
+            await checkLegacyPayment(order.orderId, order.paymentGateway);
+        }
+    } finally { legacyRunning = false; }
 }
 
-async function fulfillLatePakasirOrder(orderId) {
-    // Klaim atomik: hanya satu proses (polling/webhook/sweeper) yang menangani.
-    // reservedItems langsung dikosongkan saat klaim: akun lama mungkin sudah terjual ke orang
-    // lain, jadi /resend tidak boleh mengirimnya. Akun yang benar diisi lagi di bawah.
-    const order = await Order.findOneAndUpdate(
-        { orderId, paymentGateway: 'pakasir', status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] } },
-        { $set: { status: 'PAID', paidAt: new Date(), latePaid: true, reservedItems: [] }, $unset: { expiresAt: '' } },
-        { new: false } // dokumen SEBELUM diubah -> masih berisi daftar akun lama
-    );
-    if (!order) return { ok: false, reason: 'not_late' };
-    order.status = 'PAID';
-    order.latePaid = true;
-
-    const oldItems = Array.isArray(order.reservedItems) ? order.reservedItems.slice() : [];
-    const qty = order.quantity || oldItems.length || 1;
-    const buyer = order.customerInfo && order.customerInfo.telegramUserId;
-    let items = null;
-    // 1) Akun yang dulu direservasi masih ada di stok? -> ambil kembali persis akun itu.
-    if (oldItems.length > 0) {
-        const r = await Product.updateOne(
-            { id: order.productId, variants: { $elemMatch: { slug: order.variantSlug, stock: { $all: oldItems } } } },
-            { $pull: { 'variants.$.stock': { $in: oldItems } } }
-        ).catch(() => null);
-        if (r && r.modifiedCount === 1) items = oldItems;
-    }
-    // 2) Kalau sudah terjual ke orang lain -> ambil akun baru dari stok.
-    if (!items) items = await takeFreshItems(order.productId, order.variantSlug, qty);
-
-    const label = `${order.productName || '-'}${order.variantName ? ' - ' + order.variantName : ''}`;
-    if (!items) {
-        // Stok habis: order tetap LUNAS tapi belum terkirim -> muncul di /belumkirim
-        // (setelah dikirim manual, tandai dengan /tandaikirim <ID order>).
-        for (const id of ownerIdList()) {
-            await bot.telegram.sendMessage(id,
-                `💰⚠️ PEMBAYARAN TELAT DITERIMA — STOK HABIS\n\nOrder: ${orderId}\nUser: ${buyer || '-'}\nProduk: ${label} x${qty}\n` +
-                `Dibayar: Rp ${Number(order.totalPaid || order.amount || 0).toLocaleString('id-ID')}\n\n` +
-                'Pembeli membayar setelah invoice kedaluwarsa/dibatalkan, tetapi stok sudah habis. Kirim akun manual atau refund, lalu /tandaikirim ' + orderId
-            ).catch(() => {});
-        }
-        if (buyer) {
-            await bot.telegram.sendMessage(buyer,
-                `✅ Pembayaran Anda untuk order ${orderId} sudah kami terima.\n\n` +
-                'Stok untuk pesanan ini sedang kosong, admin akan segera mengirim akun Anda secara manual atau menghubungi Anda. Mohon ditunggu 🙏'
-            ).catch(() => {});
-        }
-        return { ok: false, reason: 'no_stock' };
-    }
-
-    await Order.updateOne({ _id: order._id }, { $set: { reservedItems: items } });
-    order.reservedItems = items;
-    await User.updateOne({ id: buyer }, { $inc: { totalSpent: order.amount } }).catch(() => {});
-    for (const id of ownerIdList()) {
-        await bot.telegram.sendMessage(id,
-            `💰 Pembayaran TELAT diterima untuk order ${orderId} (${label} x${qty}). Akun dikirim otomatis ke pembeli.`
-        ).catch(() => {});
-    }
-    await deliverAccountsToCustomer(order, 'QRIS');
-    return { ok: true };
-}
-
-// Cek ulang berkala order Pakasir 24 jam terakhir.
-// Umur < 1 jam dicek tiap ±2 menit, sisanya tiap ±15 menit (hemat request).
 let pakasirSweeping = false;
 async function sweepPakasirOrders() {
     if (pakasirSweeping) return;
     pakasirSweeping = true;
     try {
         const now = Date.now();
-        const candidates = await Order.find({
-            paymentGateway: 'pakasir',
-            pakasirTxnId: { $exists: true, $ne: null },
-            status: { $in: ['PENDING', 'EXPIRED', 'CANCELLED', 'FAILED'] },
-            pakasirFinal: { $ne: true },
-            createdAt: { $gte: new Date(now - 25 * 60 * 60 * 1000) },
-        }).sort({ pakasirCheckedAt: 1 }).limit(80).lean();
-
-        let checks = 0;
-        for (const o of candidates) {
-            if (paymentSessions.has(o.orderId)) continue; // masih dipantau polling aktif
-            const age = now - new Date(o.createdAt).getTime();
-            const every = age < 60 * 60 * 1000 ? 2 * 60 * 1000 : 15 * 60 * 1000;
-            if (o.pakasirCheckedAt && now - new Date(o.pakasirCheckedAt).getTime() < every - 5000) continue;
-            if (checks >= 25) break;
-            checks += 1;
-
-            const st = await pakasirStatusOf(o.pakasirTxnId);
-            if (st) await Order.updateOne({ _id: o._id }, { $set: { pakasirCheckedAt: new Date() } }).catch(() => {});
-            try {
-                if (st === 'completed') {
-                    if (o.status === 'PENDING') {
-                        const r = await fulfillPakasirPaidOrder(o.orderId);
-                        if (!r.ok && r.reason === 'not_pending') await fulfillLatePakasirOrder(o.orderId);
-                    } else {
-                        await fulfillLatePakasirOrder(o.orderId);
+        const filter = { paymentGateway: 'pakasir', pakasirTxnId: { $type: 'string' },
+            orderId: { $nin: Array.from(paymentSessions.keys()) } };
+        // Reserve independent capacity for active and late payments.
+        for (const [criteria, limit] of [
+            [{ status: 'PENDING' }, 25],
+            [{ status: { $in: ['EXPIRED', 'CANCELLED', 'FAILED'] },
+                createdAt: { $gte: new Date(now - 25 * 3600000) },
+                $or: [{ pakasirCheckedAt: null }, { pakasirCheckedAt: { $lt: new Date(now - 15 * 60000) } }] }, 5],
+        ]) {
+            const batch = await Order.find({ ...filter, ...criteria }).sort({ pakasirCheckedAt: 1, _id: 1 }).limit(limit).lean();
+            for (const order of batch) {
+                if (paymentSessions.has(order.orderId)) continue;
+                try {
+                    await Order.updateOne({ _id: order._id }, { $set: { pakasirCheckedAt: new Date() } });
+                    const status = await pakasirStatusOf(order.pakasirTxnId, order.amount);
+                    if (status === 'completed') await fulfillPayment(order.orderId, 'pakasir');
+                    else if (terminal.has(status) && order.status === 'PENDING') {
+                        await orderStore.release(order.orderId, 'pakasir', status);
                     }
-                    console.log(`[PAKASIR SWEEP] ${o.orderId} ternyata sudah dibayar -> diproses.`);
-                } else if (st === 'canceled' || st === 'cancelled' || st === 'expired' || st === 'failed') {
-                    await Order.updateOne({ _id: o._id }, { $set: { pakasirFinal: true } }).catch(() => {});
-                    if (o.status === 'PENDING') await expirePakasirOrder(o.orderId);
-                } else if (st === 'pending' && o.status === 'PENDING' && age > 15 * 60 * 1000) {
-                    // Tidak ada polling aktif (mis. bot restart) & belum dibayar -> kembalikan stok.
-                    // Order tetap dipantau: kalau dibayar telat, akun tetap dikirim.
-                    await expirePakasirOrder(o.orderId);
-                }
-            } catch (e) {
-                console.error(`[PAKASIR SWEEP] ${o.orderId} error:`, e.message);
+                } catch (err) { console.error('[QRIS]', order.orderId, err.name); }
             }
-            await new Promise((r) => setTimeout(r, 400));
         }
-    } catch (e) {
-        console.error('[PAKASIR SWEEP] Error:', e.message);
-    } finally {
-        pakasirSweeping = false;
-    }
+        // Crash between committing the reservation and recording the provider ID.
+        const incomplete = await Order.find({ paymentGateway: 'pakasir', status: 'PENDING',
+            pakasirTxnId: null, paymentReviewAt: null, createdAt: { $lt: new Date(now - 5 * 60000) }
+        }).select('orderId').limit(5).lean();
+        for (const order of incomplete) await flagInvoiceProblem(order.orderId, true);
+    } finally { pakasirSweeping = false; }
 }
 
-// Rekonsiliasi saat startup: kalau bot mati SETELAH customer bayar tapi SEBELUM
-// polling melihat "completed", cek ulang order Pakasir PENDING langsung ke Pakasir.
-async function reconcilePakasirPendingOrders() {
-    try {
-        const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-        const pendings = await Order.find({
-            status: 'PENDING',
-            paymentGateway: 'pakasir',
-            createdAt: { $gte: since },
-        }).lean();
-        if (pendings.length === 0) return;
-        console.log(`[RECONCILE] Cek ulang ${pendings.length} order Pakasir PENDING...`);
-        let fulfilled = 0;
-        for (const o of pendings) {
-            try {
-                const res = await qrisGw.checkPaymentStatus(o.pakasirTxnId);
-                const status = String(res?.status || '').toLowerCase();
-                if (status === 'completed') {
-                    const r = await fulfillPakasirPaidOrder(o.orderId);
-                    if (r && r.ok) { fulfilled += 1; console.log(`[RECONCILE] Order ${o.orderId} dipenuhi.`); }
-                }
-            } catch (e) {
-                console.error(`[RECONCILE] gagal cek ${o.orderId}:`, e.message);
-            }
-            await new Promise((r) => setTimeout(r, 500));
-        }
-        if (fulfilled > 0) console.log(`[RECONCILE] Selesai: ${fulfilled} order dipenuhi setelah restart.`);
-    } catch (error) {
-        console.error('[RECONCILE] Error:', error.message);
+bot.action(/^cancel_payment_pakasir_(.*)$/, async ctx => {
+    await ctx.answerCbQuery().catch(() => {});
+    const orderId = ctx.match[1];
+    const order = await Order.findOne({ orderId, paymentGateway: 'pakasir', status: 'PENDING',
+        'customerInfo.telegramUserId': String(ctx.from.id) }).lean();
+    if (!order) return ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
+    let status = await pakasirStatusOf(order.pakasirTxnId, order.amount);
+    if (status === 'pending' && qrisGw.isAgpTxn(order.pakasirTxnId)) {
+        await qrisGw.cancelTransaction(order.pakasirTxnId);
+        status = await pakasirStatusOf(order.pakasirTxnId, order.amount);
     }
-}
-
-// Handler pembatalan pembayaran Pakasir (QRIS ALL). Didaftarkan sebelum handler generic.
-bot.action(/^cancel_payment_pakasir_(.*)$/, async (ctx) => {
-    try {
-        await ctx.answerCbQuery().catch(() => {});
-        const orderId = ctx.match[1];
-        // Cek dulu ke Pakasir: kalau ternyata SUDAH dibayar, pesanan tidak dibatalkan.
-        const existing = await Order.findOne({ orderId }).lean();
-        if (existing && existing.status === 'PENDING' && existing.pakasirTxnId
-            && await pakasirStatusOf(existing.pakasirTxnId) === 'completed') {
-            const r = await fulfillPakasirPaidOrder(orderId);
-            if (r.ok || r.reason === 'already_paid') {
-                await ctx.reply('✅ Pembayaran Anda sudah kami terima, jadi pesanan tidak dibatalkan. Akun dikirim di chat ini.').catch(() => {});
-                return;
-            }
-        }
-        const paymentSession = paymentSessions.get(orderId);
-        if (paymentSession) {
-            clearInterval(paymentSession.pollingId);
-            clearTimeout(paymentSession.timeoutId);
-            paymentSessions.delete(orderId);
-            await ctx.deleteMessage(paymentSession.qrPhotoMsgId).catch(() => {});
-        } else {
-            await ctx.deleteMessage().catch(() => {});
-        }
-        const session = await mongoose.startSession();
-        session.startTransaction();
-        try {
-            const order = await Order.findOneAndUpdate({ orderId: orderId, status: 'PENDING' }, { $set: { status: 'CANCELLED', cancelledAt: new Date() } }, { new: true, session: session });
-            if (!order) {
-                await ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
-                await session.abortTransaction().catch(() => {});
-                session.endSession();
-                return;
-            }
-            if (order.reservedItems && order.reservedItems.length > 0) {
-                await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $push: { "variants.$.stock": { $each: order.reservedItems } }, $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }).session(session);
-            }
-            await session.commitTransaction();
-            // AutoGoPay: batalkan juga di provider. Kalau gagal, pembayaran telat tetap dideteksi sweeper.
-            if (order.pakasirTxnId && qrisGw.isAgpTxn(order.pakasirTxnId)) await qrisGw.cancelTransaction(order.pakasirTxnId).catch(() => {});
-            await ctx.reply('❌ Pesanan QRIS Anda telah berhasil dibatalkan.\nMohon JANGAN membayar QRIS yang sudah dibatalkan.').catch(() => {});
-        } catch (dbError) {
-            await session.abortTransaction().catch(() => {});
-            console.error('Database error during Pakasir cancellation:', dbError);
-            await ctx.reply('❌ Terjadi kesalahan internal saat membatalkan pesanan.');
-        } finally {
-            session.endSession();
-        }
-    } catch (error) {
-        console.error('Error in cancel_payment_pakasir:', error);
-        await ctx.reply('❌ Terjadi kesalahan saat memproses pembatalan.');
+    if (status === 'completed') {
+        await fulfillPayment(orderId, 'pakasir');
+        return ctx.reply('Pembayaran sudah diterima.');
     }
+    if (!terminal.has(status)) {
+        await ctx.deleteMessage().catch(() => {});
+        return ctx.reply('Jangan bayar QRIS ini. Stok ditahan sampai provider mengonfirmasi pembatalan atau kedaluwarsa.');
+    }
+    const released = await orderStore.release(orderId, 'pakasir', status);
+    if (!released) return ctx.reply('Pesanan sudah diproses.');
+    stopPayment(orderId);
+    await ctx.deleteMessage().catch(() => {});
+    return ctx.reply('Invoice sudah tidak aktif. Jangan melakukan pembayaran.');
 });
-
-// ===== Pemenuhan order yang sudah dibayar (dipanggil oleh webhook QRIN — legacy) =====
-async function fulfillQrinPaidOrder(orderId) {
-    const order = await Order.findOneAndUpdate(
-        { orderId: orderId, status: 'PENDING', paymentGateway: 'qrin' }, // hanya order QRIN
-        { $set: { status: 'PAID', paidAt: new Date() }, $unset: { expiresAt: "" } },
-        { new: true }
-    );
-    if (!order) {
-        const existing = await Order.findOne({ orderId: orderId }).lean();
-        if (existing && existing.status === 'PAID') return { ok: false, reason: 'already_paid' };
-        return { ok: false, reason: 'not_pending' };
-    }
-
-    const sess = paymentSessions.get(orderId);
-    if (sess) {
-        clearTimeout(sess.timeoutId);
-        paymentSessions.delete(orderId);
-        if (sess.chatId && sess.qrPhotoMsgId) {
-            await bot.telegram.deleteMessage(sess.chatId, sess.qrPhotoMsgId).catch(() => {});
-        }
-    }
-
-    await Product.updateOne(
-        { id: order.productId, "variants.slug": order.variantSlug },
-        { $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }
-    );
-    await User.updateOne({ id: order.customerInfo.telegramUserId }, { $inc: { totalSpent: order.amount } });
-
-    // Kirim akun via helper tahan-banting (fallback teks biasa + lapor owner bila gagal).
-    await deliverAccountsToCustomer(order, 'QRIS');
-    return { ok: true };
-}
 
 // ===== Webhook / Callback QRIN =====
 // Daftarkan URL callback di QRIN ke: https://alimcloud.id/callback
@@ -2807,7 +2470,7 @@ app.post(['/callback', '/qrin/callback'], async (req, res) => {
         if (!orderId) return res.status(400).json({ success: false, message: 'no_ref_merchant missing' });
 
         if (status === 'success') {
-            const result = await fulfillQrinPaidOrder(orderId);
+            const result = await fulfillPayment(orderId, 'qrin');
             if (!result.ok && result.reason === 'not_pending') {
                 for (const ownerId of ownerIdList()) {
                     await bot.telegram.sendMessage(ownerId, `⚠️ [QRIN] Pembayaran diterima untuk order ${orderId} tetapi status order bukan PENDING. Perlu cek manual.`).catch(() => {});
@@ -2821,173 +2484,23 @@ app.post(['/callback', '/qrin/callback'], async (req, res) => {
     }
 });
 
-// Handler pembatalan pembayaran QRIN (QRIS ALL). Didaftarkan sebelum handler generic.
-bot.action(/^cancel_payment_qrin_(.*)$/, async (ctx) => {
-    try {
-        await ctx.answerCbQuery();
-        const orderId = ctx.match[1];
-        const paymentSession = paymentSessions.get(orderId);
-        if (paymentSession) {
-            clearTimeout(paymentSession.timeoutId);
-            paymentSessions.delete(orderId);
-            await ctx.deleteMessage(paymentSession.qrPhotoMsgId).catch(() => {});
-        } else {
+// Legacy buttons must never release a different gateway's reservation.
+bot.action(/^cancel_payment_(?:(qrin|tokopay|dana)_)?(.+)$/, async ctx => {
+    await ctx.answerCbQuery().catch(() => {});
+    const gateway = ctx.match[1] || 'linkqu';
+    const orderId = ctx.match[2];
+    const order = await Order.findOne({ orderId, paymentGateway: gateway, status: 'PENDING',
+        'customerInfo.telegramUserId': String(ctx.from.id) }).lean();
+    if (!order) return ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
+    if (gateway === 'dana') await dana.cancelDanaPayment(orderId);
+    if (gateway === 'dana' || gateway === 'linkqu') {
+        if (await checkLegacyPayment(orderId, gateway)) {
+            stopPayment(orderId);
             await ctx.deleteMessage().catch(() => {});
+            return ctx.reply('Status pembayaran sudah diperbarui.');
         }
-        const session = await mongoose.startSession();
-        session.startTransaction();
-        try {
-            const order = await Order.findOneAndUpdate({ orderId: orderId, status: 'PENDING' }, { $set: { status: 'CANCELLED', cancelledAt: new Date() } }, { new: true, session: session });
-            if (!order) {
-                await ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
-                await session.abortTransaction();
-                session.endSession();
-                return;
-            }
-            if (order.reservedItems && order.reservedItems.length > 0) {
-                await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $push: { "variants.$.stock": { $each: order.reservedItems } }, $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }).session(session);
-            }
-            await session.commitTransaction();
-            await ctx.reply('❌ Pesanan QRIS Anda telah berhasil dibatalkan.');
-        } catch (dbError) {
-            await session.abortTransaction();
-            console.error('Database error during QRIN cancellation:', dbError);
-            await ctx.reply('❌ Terjadi kesalahan internal saat membatalkan pesanan.');
-        } finally {
-            session.endSession();
-        }
-    } catch (error) {
-        console.error('Error in cancel_payment_qrin:', error);
-        await ctx.reply('❌ Terjadi kesalahan saat memproses pembatalan.');
     }
-});
-
-
-// [KODE ASLI DIKEMBALIKAN] Handler terpisah untuk membatalkan pembayaran Tokopay
-bot.action(/^cancel_payment_tokopay_(.*)$/, async (ctx) => {
-    try {
-        await ctx.answerCbQuery();
-        const orderId = ctx.match[1];
-        const paymentSession = paymentSessions.get(orderId);
-        if (paymentSession) {
-            clearInterval(paymentSession.pollingId);
-            clearTimeout(paymentSession.timeoutId);
-            paymentSessions.delete(orderId);
-            await ctx.deleteMessage(paymentSession.qrPhotoMsgId).catch(() => {});
-        } else {
-            await ctx.deleteMessage().catch(() => {});
-        }
-        const session = await mongoose.startSession();
-        session.startTransaction();
-        try {
-            const order = await Order.findOneAndUpdate({ orderId: orderId, status: 'PENDING' }, { $set: { status: 'CANCELLED', cancelledAt: new Date() } }, { new: true, session: session });
-            if (!order) {
-                await ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
-                await session.abortTransaction();
-                session.endSession();
-                return;
-            }
-            if (order.reservedItems && order.reservedItems.length > 0) {
-                await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $push: { "variants.$.stock": { $each: order.reservedItems } }, $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }).session(session);
-            }
-            await session.commitTransaction();
-            await ctx.reply('❌ Pesanan Anda telah berhasil dibatalkan.');
-        } catch (dbError) {
-            await session.abortTransaction();
-            console.error('Database error during Tokopay cancellation:', dbError);
-            await ctx.reply('❌ Terjadi kesalahan internal saat membatalkan pesanan.');
-        } finally {
-            session.endSession();
-        }
-    } catch (error) {
-        console.error('Error in cancel_payment_tokopay:', error);
-        await ctx.reply('❌ Terjadi kesalahan saat memproses pembatalan.');
-    }
-});
-
-// [KODE ASLI DIKEMBALIKAN] Handler terpisah untuk membatalkan pembayaran DANA
-bot.action(/^cancel_payment_dana_(.*)$/, async (ctx) => {
-    try {
-        await ctx.answerCbQuery();
-        const orderId = ctx.match[1];
-        await dana.cancelDanaPayment(orderId); // Panggilan spesifik untuk DANA
-        const paymentSession = paymentSessions.get(orderId);
-        if (paymentSession) {
-            clearInterval(paymentSession.pollingId);
-            clearTimeout(paymentSession.timeoutId);
-            paymentSessions.delete(orderId);
-            await ctx.deleteMessage(paymentSession.qrPhotoMsgId).catch(() => {});
-        } else {
-            await ctx.deleteMessage().catch(() => {});
-        }
-        const session = await mongoose.startSession();
-        session.startTransaction();
-        try {
-            const order = await Order.findOneAndUpdate({ orderId: orderId, status: 'PENDING' }, { $set: { status: 'CANCELLED', cancelledAt: new Date() } }, { new: true, session: session });
-            if (!order) {
-                await ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
-                await session.abortTransaction();
-                session.endSession();
-                return;
-            }
-            if (order.reservedItems && order.reservedItems.length > 0) {
-                await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $push: { "variants.$.stock": { $each: order.reservedItems } }, $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }).session(session);
-            }
-            await session.commitTransaction();
-            await ctx.reply('❌ Pesanan DANA Anda telah berhasil dibatalkan.');
-        } catch (dbError) {
-            await session.abortTransaction();
-            console.error('Database error during DANA cancellation:', dbError);
-            await ctx.reply('❌ Terjadi kesalahan internal saat membatalkan pesanan.');
-        } finally {
-            session.endSession();
-        }
-    } catch (error) {
-        console.error('Error in cancel_payment_dana:', error);
-        await ctx.reply('❌ Terjadi kesalahan saat memproses pembatalan.');
-    }
-});
-
-// [KODE ASLI DIKEMBALIKAN] Handler terpisah untuk membatalkan pembayaran Linkqu (QRIS umum)
-bot.action(/^cancel_payment_(.*)$/, async (ctx) => {
-    try {
-        await ctx.answerCbQuery();
-        const orderId = ctx.match[1];
-        const paymentSession = paymentSessions.get(orderId);
-        if (paymentSession) {
-            clearInterval(paymentSession.pollingId);
-            clearTimeout(paymentSession.timeoutId);
-            paymentSessions.delete(orderId);
-            await ctx.deleteMessage(paymentSession.qrPhotoMsgId).catch(() => {});
-        } else {
-            await ctx.deleteMessage().catch(() => {});
-        }
-        const session = await mongoose.startSession();
-        session.startTransaction();
-        try {
-            const order = await Order.findOneAndUpdate({ orderId: orderId, status: 'PENDING' }, { $set: { status: 'CANCELLED', cancelledAt: new Date() } }, { new: true, session: session });
-            if (!order) {
-                await ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
-                await session.abortTransaction();
-                session.endSession();
-                return;
-            }
-            if (order.reservedItems && order.reservedItems.length > 0) {
-                await Product.updateOne({ id: order.productId, "variants.slug": order.variantSlug }, { $push: { "variants.$.stock": { $each: order.reservedItems } }, $pull: { "variants.$.reserved_stock": { $in: order.reservedItems } } }).session(session);
-            }
-            await session.commitTransaction();
-            await ctx.reply('❌ Pesanan QRIS Anda telah berhasil dibatalkan.');
-        } catch (dbError) {
-            await session.abortTransaction();
-            console.error('Database error during Linkqu cancellation:', dbError);
-            await ctx.reply('❌ Terjadi kesalahan internal saat membatalkan pesanan.');
-        } finally {
-            session.endSession();
-        }
-    } catch (error) {
-        console.error('Error in cancel_payment:', error);
-        await ctx.reply('❌ Terjadi kesalahan saat memproses pembatalan.');
-    }
+    await ctx.reply('Pembatalan belum terkonfirmasi. Jangan bayar ulang. Hubungi admin untuk memeriksa invoice.');
 });
 
 bot.command('stock', async (ctx) => {
@@ -3258,14 +2771,15 @@ bot.hears(/^[^\/]/, async (ctx) => {
                 }
             };
 
-            const task = runBroadcast(bot.telegram, {
+            const task = runBroadcast({
                 text: message,
+                statusChat: ctx.chat.id, statusMessage: statusMessage.message_id,
                 attachStock: true,
                 onProgress: (done, running) => updateStatus(
                     `⏳ *Mengirim broadcast...*\n\n` +
                     `Terkirim: ${running.success} / ${running.total}`
                 )
-            }).then(result => updateStatus(formatBroadcastSummary(result)))
+            })
                 .catch(() => updateStatus('Broadcast terhenti sebelum selesai.'))
                 .finally(() => broadcasts.delete(userId));
             broadcasts.set(userId, task);
@@ -3728,7 +3242,7 @@ bot.command('tandaikirim', async (ctx) => {
     if (!ownerIdList().includes(String(ctx.from.id))) return;
     const orderId = ctx.message.text.replace(/^\/tandaikirim(@\w+)?\s*/i, '').trim();
     if (!orderId) return ctx.reply('Format: /tandaikirim <ID_ORDER>\nLihat daftar dengan /belumkirim');
-    const r = await Order.updateOne({ orderId, status: 'PAID' }, { $set: { delivered: true, deliveredAt: new Date() } });
+    const r = await Order.updateOne({ orderId, status: 'PAID', deliveryState: { $ne: 'SENDING' } }, { $set: { delivered: true, deliveredAt: new Date(), deliveryState: 'DELIVERED' } });
     return ctx.reply(r.matchedCount ? `✅ Order ${orderId} ditandai sudah terkirim.` : `❌ Order ${orderId} tidak ditemukan / belum lunas.`);
 });
 
@@ -3743,7 +3257,8 @@ bot.command('resend', async (ctx) => {
         if (!order) return ctx.reply('❌ Order tidak ditemukan.');
         if (order.status !== 'PAID') return ctx.reply(`❌ Status order = ${order.status} (bukan PAID).`);
         if (!order.reservedItems || order.reservedItems.length === 0) return ctx.reply('❌ Data akun order ini sudah kosong (lewat masa retensi).');
-        const ok = await deliverAccountsToCustomer(order, String(order.paymentGateway || '').toLowerCase() === 'dana' ? 'DANA' : 'QRIS');
+        if (order.delivered) return ctx.reply('Order sudah ditandai terkirim. Periksa chat pembeli.');
+        const ok = await deliverAccountsToCustomer(order, order.paymentGateway === 'dana' ? 'DANA' : 'QRIS', true);
         await ctx.reply(ok ? `✅ Akun order \`${orderId}\` berhasil dikirim ulang.` : `❌ Masih gagal kirim untuk \`${orderId}\`. Cek apakah bot diblokir user.`, { parse_mode: 'Markdown' });
     } catch (err) { await ctx.reply(`❌ Gagal: ${err.message}`); }
 });
@@ -3858,11 +3373,17 @@ function schedule(job, firstDelay, interval) {
     setTimeout(run, firstDelay).unref();
     setInterval(run, interval).unref();
 }
-connectWithRetry(connectDB, shutdown.signal).then(() => {
+connectWithRetry(async () => {
+    if (!databaseReady()) await connectDB();
+    await Order.updateMany({ status: 'PENDING', expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
+}, shutdown.signal).then(() => {
     if (shutdown.signal.aborted) return;
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
-    schedule(sweepPakasirOrders, 20000, 120000);
+    schedule(sweepPakasirOrders, 5000, 60000);
+    schedule(broadcastJobs.resume, 5000, 30000);
+    schedule(recoverDeliveries, 3000, 30000);
+    schedule(recoverLegacy, 15000, 120000);
 });
 
 async function stopService(reason, code = 0) {
@@ -3874,6 +3395,7 @@ async function stopService(reason, code = 0) {
     try {
         await Promise.all([closed, dispatcher.drain()]);
         await Promise.allSettled(broadcasts.values());
+        await broadcastJobs.drain();
         await mongoose.disconnect();
     } finally {
         clearTimeout(deadline);

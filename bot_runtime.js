@@ -21,6 +21,8 @@ async function connectWithRetry(connect, signal) {
 function createDispatcher(onError, limit = 10, capacity = 40) {
     const queued = [];
     const busy = new Set();
+    let capacityWaiter;
+    let wakePoll;
     let draining;
     let resolveDrain;
     function pump() {
@@ -34,7 +36,10 @@ function createDispatcher(onError, limit = 10, capacity = 40) {
                 .catch(error => console.error('[BOT] Handler error:', error.name))
                 .finally(() => {
                     busy.delete(job.key);
-                    job.finish();
+                    if (busy.size + queued.length < capacity && wakePoll) {
+                        wakePoll();
+                        capacityWaiter = wakePoll = undefined;
+                    }
                     pump();
                     if (!busy.size && !queued.length) resolveDrain?.();
                 });
@@ -44,12 +49,15 @@ function createDispatcher(onError, limit = 10, capacity = 40) {
         dispatch(ctx, next) {
             if (draining) return;
             const key = String(ctx.from?.id || ctx.chat?.id || 'channel');
-            let finish;
-            const done = new Promise(resolve => { finish = resolve; });
-            queued.push({ ctx, key, next, finish });
+            queued.push({ ctx, key, next });
             pump();
-            if (busy.size + queued.length >= capacity) return done;
+            if (busy.size + queued.length >= capacity) {
+                // Wake as soon as ANY slot opens, even when this buyer has a slow job.
+                capacityWaiter ||= new Promise(resolve => { wakePoll = resolve; });
+                return capacityWaiter;
+            }
         },
+        available: () => Math.max(1, capacity - busy.size - queued.length),
         stats: () => ({ active: busy.size, queued: queued.length }),
         drain() {
             if (!draining) draining = new Promise(resolve => { resolveDrain = resolve; });

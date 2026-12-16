@@ -159,53 +159,10 @@ async function ensureTtlIndex() {
 // -----------------------------------------------------------------
 // Pembersihan utama
 // -----------------------------------------------------------------
-async function recoverStrandedStock() {
-    line();
-    console.log('PEMULIHAN STOK NYANGKUT');
-    line();
-    console.log('  Order yang masih PENDING > 1 jam berarti prosesnya gagal di');
-    console.log('  tengah jalan (invoice hanya hidup 3 menit). Stoknya tertinggal');
-    console.log('  di reserved_stock dan tidak bisa dijual lagi.');
-    console.log('');
-
-    const strandedCutoff = new Date(Date.now() - 60 * 60 * 1000);
-    const stranded = await Order.find({
-        status: 'PENDING',
-        createdAt: { $lt: strandedCutoff },
-        reservedItems: { $exists: true, $ne: [] }
-    }).lean();
-
-    const itemCount = stranded.reduce((sum, o) => sum + (o.reservedItems || []).length, 0);
-    console.log(`  Ditemukan: ${stranded.length} order (${itemCount} item stok tertahan)`);
-
-    if (stranded.length === 0) {
-        console.log('');
-        return;
-    }
-    if (!APPLY) {
-        console.log('  -> (dry run, stok belum dikembalikan)');
-        console.log('');
-        return;
-    }
-
-    let recovered = 0;
-    for (const order of stranded) {
-        try {
-            await Product.updateOne(
-                { id: order.productId, 'variants.slug': order.variantSlug },
-                {
-                    $push: { 'variants.$.stock': { $each: order.reservedItems } },
-                    $pull: { 'variants.$.reserved_stock': { $in: order.reservedItems } }
-                }
-            );
-            await Order.updateOne({ _id: order._id, status: 'PENDING' }, { $set: { status: 'EXPIRED' } });
-            recovered += 1;
-        } catch (error) {
-            console.log(`  - ${order.orderId}: GAGAL (${error.message})`);
-        }
-    }
-    console.log(`  -> stok dari ${recovered} order DIKEMBALIKAN ke penjualan.`);
-    console.log('');
+async function reportPending() {
+    const count = await Order.countDocuments({ status: 'PENDING', createdAt: { $lt: new Date(Date.now() - 3600000) } });
+    console.log('Order menunggu verifikasi provider lebih dari satu jam:', count);
+    if (APPLY) await Order.updateMany({ status: 'PENDING', expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
 }
 
 async function cleanOrders() {
@@ -213,12 +170,12 @@ async function cleanOrders() {
     console.log('PEMBERSIHAN COLLECTION orders');
     line();
 
-    const junkCutoff = new Date(Date.now() - JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000);
-    const junkFilter = { status: { $ne: 'PAID' }, createdAt: { $lt: junkCutoff } };
+    const junkCutoff = new Date(Date.now() - Math.max(26, JUNK_ORDER_TTL_HOURS) * 60 * 60 * 1000);
+    const junkFilter = { status: { $in: ['EXPIRED','CANCELLED','FAILED'] }, createdAt: { $lt: junkCutoff } };
     const junkCount = await Order.countDocuments(junkFilter);
 
     console.log(`1. Order TIDAK LUNAS lebih tua dari ${JUNK_ORDER_TTL_HOURS} jam`);
-    console.log(`   (PENDING / EXPIRED / CANCELLED / FAILED)`);
+    console.log(`   (EXPIRED / CANCELLED / FAILED)`);
     console.log(`   Ditemukan: ${junkCount} dokumen`);
     if (junkCount > 0) {
         const byStatus = await Order.aggregate([
@@ -238,6 +195,7 @@ async function cleanOrders() {
 
     const stripCutoff = new Date(Date.now() - PAID_ITEMS_RETENTION_DAYS * 24 * 60 * 60 * 1000);
     const stripFilter = {
+        delivered: true,
         status: 'PAID',
         createdAt: { $lt: stripCutoff },
         $or: [
@@ -285,14 +243,14 @@ async function cleanOrders() {
     // Beri expiresAt pada order sampah LAMA yang belum punya, supaya TTL bisa
     // mengurusnya sendiri ke depannya.
     const needTtl = await Order.countDocuments({
-        status: { $ne: 'PAID' },
+        status: { $in: ['EXPIRED','CANCELLED','FAILED'] },
         expiresAt: { $exists: false }
     });
     console.log(`4. Order tidak lunas tanpa expiresAt: ${needTtl}`);
     if (needTtl > 0 && APPLY) {
         const result = await Order.updateMany(
-            { status: { $ne: 'PAID' }, expiresAt: { $exists: false } },
-            { $set: { expiresAt: new Date(Date.now() + JUNK_ORDER_TTL_HOURS * 60 * 60 * 1000) } }
+            { status: { $in: ['EXPIRED','CANCELLED','FAILED'] }, expiresAt: { $exists: false } },
+            { $set: { expiresAt: new Date(Date.now() + Math.max(26, JUNK_ORDER_TTL_HOURS) * 60 * 60 * 1000) } }
         );
         console.log(`   -> ${result.modifiedCount} dokumen dijadwalkan kedaluwarsa.`);
     } else if (needTtl > 0) {
@@ -358,7 +316,7 @@ async function main() {
     await printUsage('PEMAKAIAN STORAGE — SEBELUM');
     await diagnose();
     await ensureTtlIndex();
-    await recoverStrandedStock();
+    await reportPending();
     await cleanOrders();
     if (REINDEX) await rebuildIndexes();
 

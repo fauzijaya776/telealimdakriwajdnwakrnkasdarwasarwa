@@ -1,7 +1,7 @@
 'use strict';
 
 // Telegraf retries transient polling errors internally; relaunch when its loop exits.
-module.exports = function createBotRunner(bot) {
+module.exports = function createBotRunner(bot, dispatcher) {
     let stopping = false;
     let running = false;
     let lastPollAt = 0;
@@ -19,6 +19,9 @@ module.exports = function createBotRunner(bot) {
         if (!lifecycle) return callApi(method, payload, options);
         // Telegraf's default HTTP timeout is 500s; a stuck request must release the poller.
         const timeout = method === 'getUpdates' && payload?.timeout ? 75000 : 20000;
+        if (dispatcher && method === 'getUpdates' && payload?.timeout) {
+            payload = { ...payload, limit: Math.min(100, dispatcher.available()) };
+        }
         const controller = new AbortController();
         const upstream = options?.signal;
         const abort = () => controller.abort();

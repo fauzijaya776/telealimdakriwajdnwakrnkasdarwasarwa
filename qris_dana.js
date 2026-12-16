@@ -11,7 +11,7 @@ async function createDanaPayment(orderId, amount) {
   const url = `${API_URL}/api/create-payment`;
   const data = { orderId, amount: parseInt(amount, 10) };
   try {
-    const response = await axios.post(url, data);
+    const response = await axios.post(url, data, { timeout: 12000 });
     return { success: true, ...response.data };
   } catch (error) {
     const errorMessage = error.response ? JSON.stringify(error.response.data) : error.message;
@@ -23,7 +23,7 @@ async function createDanaPayment(orderId, amount) {
 async function checkDanaPaymentStatus(orderId) {
   const url = `${API_URL}/api/check-status/${orderId}`;
   try {
-    const response = await axios.get(url);
+    const response = await axios.get(url, { timeout: 12000 });
     return response.data;
   } catch (error) {
     // Mengembalikan status pending jika ada error koneksi agar polling berlanjut
@@ -41,7 +41,7 @@ async function cancelDanaPayment(orderId) {
   const url = `${API_URL}/api/cancel-order`;
   const data = { orderId };
   try {
-    const response = await axios.post(url, data);
+    const response = await axios.post(url, data, { timeout: 12000 });
     console.log(`DANA payment cancellation successful for ${orderId}`);
     return { success: true, ...response.data };
   } catch (error) {

@@ -124,7 +124,7 @@ async function checkPaymentStatus(orderId) {
     };
 
     try {
-        const response = await axios.get(url, { headers });
+        const response = await axios.get(url, { headers, timeout: 12000 });
         const data = response.data;
         
         // REVISI: Menggunakan Mongoose untuk mencari dan memperbarui pesanan
@@ -134,16 +134,7 @@ async function checkPaymentStatus(orderId) {
         if (order.status === "PAID") return { status: "PAID", order: order };
 
         if (data.rc === "00" && data.data.status_trx === "success") {
-            if (order.status === "PENDING") {
-                order.status = "PAID";
-                order.paidAt = new Date();
-                // HEMAT STORAGE: simpan ringkasan saja, bukan payload mentah.
-                order.paymentDetails = slimPaymentDetails(data.data);
-                // Order lunas tidak boleh ikut terhapus TTL.
-                order.expiresAt = undefined;
-                await order.save();
-            }
-            return { status: "PAID", order: order };
+            return { status: "PAID", order, details: slimPaymentDetails(data.data) };
         } else if (data.data && (data.data.status_trx === "expired" || data.data.status_trx === "failed")) {
             return { status: "EXPIRED", order: order };
         } else {

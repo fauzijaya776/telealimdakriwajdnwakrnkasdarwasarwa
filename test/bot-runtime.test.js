@@ -33,3 +33,17 @@ test('a slow buyer does not block another buyer, repeated messages stay ordered 
     assert.deepEqual(errors, ['simulated']);
     assert.deepEqual(queue.stats(), { active: 0, queued: 0 });
 });
+
+test('a full queue resumes intake on the first free slot even when the last buyer is blocked', async () => {
+    const queue = createDispatcher(() => {}, 2, 3);
+    let release;
+    const blocked = { from: { id: 1 } };
+    queue.dispatch(blocked, () => new Promise(resolve => { release = resolve; }));
+    queue.dispatch({ from: { id: 2 } }, async () => {});
+    const pressure = queue.dispatch(blocked, async () => {});
+    await pressure;
+    assert.equal(queue.available(), 1);
+    release();
+    await queue.drain();
+    assert.equal(queue.available(), 3);
+});

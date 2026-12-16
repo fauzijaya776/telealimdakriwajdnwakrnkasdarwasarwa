@@ -70,6 +70,10 @@ const OrderSchema = new mongoose.Schema({
     // status PAID = uang masuk; delivered = akun sampai ke pembeli.
     delivered: { type: Boolean, default: false },
     deliveredAt: Date,
+    deliveryState: { type: String, enum: ['READY', 'SENDING', 'REVIEW', 'DELIVERED'] },
+    deliveryStartedAt: Date,
+    reviewNotifiedAt: Date,
+    paymentReviewAt: Date,
     createdAt: { type: Date, default: Date.now },
     paidAt: Date,
     cancelledAt: Date,
@@ -118,6 +122,7 @@ const SettingsSchema = new mongoose.Schema({
 OrderSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, name: 'ttl_expiresAt' });
 
 // Dipakai fitur 'Riwayat Transaksi' (sebelumnya collection scan tiap ditekan).
+OrderSchema.index({ deliveryState: 1, paidAt: 1 }, { sparse: true });
 OrderSchema.index({ 'customerInfo.telegramUserId': 1, status: 1 });
 // Dipakai sweeper Pakasir (cek ulang order 24 jam terakhir).
 OrderSchema.index({ paymentGateway: 1, status: 1, createdAt: -1 });
