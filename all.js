@@ -110,7 +110,11 @@ const botRunner = process.env.RENDER_EXTERNAL_URL && process.env.TELEGRAM_TRANSP
     }) : require('./bot_runner')(bot, dispatcher);
 const broadcasts = new Map();
 
+const renderPing = require('./render_ping')({
+    db: mongoose.connection, runner: botRunner, owners: ownerIdList,
+});
 const serviceMonitor = require('./service_monitor')({
+    pingStatus: renderPing.status,
     runner: botRunner, owners: ownerIdList, queue: dispatcher,
     databaseReady: databaseReady,
 });
@@ -147,6 +151,8 @@ bot.use(async (ctx, next) => {
 // Tombol "Matikan notifikasi" di bawah setiap testimoni channel. Didaftarkan PALING AWAL
 // supaya subscriber channel yang menekannya tidak ikut tercatat sebagai user bot.
 testimoni.attach(bot);
+
+bot.command('keepalive', renderPing.handle);
 
 // /testiulang <ID order> — kirim ulang testimoni order tertentu ke channel (khusus owner).
 // Berguna untuk order yang testimoninya terlanjur tidak masuk sebelum antrean ada.
@@ -3177,6 +3183,7 @@ connectWithRetry(async () => {
 }, shutdown.signal).then(() => {
     if (shutdown.signal.aborted) return;
     initialized = true;
+    renderPing.start();
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
     schedule(sweepPakasirOrders, 5000, 60000);
@@ -3189,6 +3196,7 @@ connectWithRetry(async () => {
 async function stopService(reason, code = 0) {
     if (shutdown.signal.aborted) return;
     shutdown.abort();
+    renderPing.stop();
     const deadline = setTimeout(() => process.exit(code), code ? 1000 : 25000);
     botRunner.stop(reason);
     const closed = new Promise(resolve => server.close(resolve));
