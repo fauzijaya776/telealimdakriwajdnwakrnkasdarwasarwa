@@ -40,6 +40,8 @@ const UserSchema = new mongoose.Schema({
 
 // Skema untuk Pesanan
 const OrderSchema = new mongoose.Schema({
+    telegramCheckoutKey: String,
+    pendingTelegramBuyer: String,
     orderId: { type: String, unique: true, required: true },
     // Dipakai TTL index di bawah: order yang TIDAK jadi dibayar otomatis
     // dihapus MongoDB setelah tanggal ini. Order PAID -> field ini di-unset,
@@ -123,6 +125,10 @@ OrderSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0, name: 'ttl_expiresA
 
 // Dipakai fitur 'Riwayat Transaksi' (sebelumnya collection scan tiap ditekan).
 OrderSchema.index({ deliveryState: 1, paidAt: 1 }, { sparse: true });
+OrderSchema.index({ telegramCheckoutKey: 1 }, { unique: true,
+    partialFilterExpression: { telegramCheckoutKey: { $type: 'string' } } });
+OrderSchema.index({ pendingTelegramBuyer: 1 }, { unique: true,
+    partialFilterExpression: { status: 'PENDING', pendingTelegramBuyer: { $type: 'string' } } });
 OrderSchema.index({ 'customerInfo.telegramUserId': 1, status: 1 });
 // Dipakai sweeper Pakasir (cek ulang order 24 jam terakhir).
 OrderSchema.index({ paymentGateway: 1, status: 1, createdAt: -1 });

@@ -67,6 +67,7 @@ const ago = (min) => new Date(Date.now() - min * 60e3);
 const o = (uid, status, min) => ({ orderId: `ALIM-${uid}-${min}`, status, createdAt: ago(min), paymentGateway: 'pakasir', customerInfo: { telegramUserId: String(uid) } });
 
 test('anti-blokir: tagihan aktif, jeda, tak dibayar beruntun, batas harian, rem darurat, kill switch', async () => {
+  assert.match((await gw.guardNewQris(fakeOrder([o(1, 'PENDING', 25)]), 1)).error, /Jangan bayar ulang/);
   assert.equal((await gw.guardNewQris(fakeOrder([o(1, 'PENDING', 2)]), 1)).live.orderId, 'ALIM-1-2');
   assert.match((await gw.guardNewQris(fakeOrder([o(1, 'CANCELLED', 1)]), 1)).error, /Tunggu/);
   assert.deepEqual(await gw.guardNewQris(fakeOrder([o(1, 'CANCELLED', 10), o(1, 'PAID', 30)]), 1), {});

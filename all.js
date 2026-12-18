@@ -97,9 +97,13 @@ const serviceMonitor = require('./service_monitor')({
     runner: botRunner, owners: ownerIdList, queue: dispatcher,
     databaseReady: databaseReady,
 });
+const checkout = require('./checkout_guard');
+const navigation = require('./navigation');
+const trackProfile = navigation.profileTracker();
 serviceMonitor.attach(bot);
 bot.use((ctx, next) => {
     protectTelegram(ctx.telegram);
+    navigation.acknowledge(ctx);
     if (!botRunner.once) return dispatcher.dispatch(ctx, next);
     botRunner.track(ctx.update, dispatcher.dispatch(ctx, () => botRunner.once(ctx.update, next), true));
 });
@@ -1036,7 +1040,7 @@ bot.use(async (ctx, next) => {
     //console.log(JSON.stringify(ctx.update, null, 2));
     if (ctx.from && !ctx.from.is_bot) {
         try {
-            ctx.state.user = await ensureUser(ctx.from);
+            ctx.state.user = await trackProfile(ctx, () => ensureUser(ctx.from));
         } catch (error) {
             console.error("Error in user middleware:", error);
         }
@@ -1045,11 +1049,10 @@ bot.use(async (ctx, next) => {
 });
 
 async function findProductAndVariant(productId, variantSlug) {
-    const product = await Product.findOne({ id: productId }).lean();
+    const [product] = await Product.aggregate([{ $match: { id: productId } }, { $project: PRODUCT_MENU_FIELDS }]);
     if (!product) return { product: null, variant: null };
     const variant = product.variants.find(v => v.slug === variantSlug);
     if (!variant) return { product, variant: null };
-    variant.stockCount = variant.stock?.length || 0;
     return { product, variant };
 }
 
@@ -1125,6 +1128,13 @@ async function generateStartMessageAndKeyboard(ctx) {
     };
 }
 
+const PRODUCT_MENU_FIELDS = {
+    id: 1, name: 1, description: 1,
+    variants: { $map: { input: { $ifNull: ['$variants', []] }, as: 'v', in: {
+        name: '$$v.name', slug: '$$v.slug', price: '$$v.price', bulk_pricing: '$$v.bulk_pricing',
+        stockCount: { $size: { $ifNull: ['$$v.stock', []] } },
+    } } },
+};
 function menuProducts(skip, limit) {
     return Product.aggregate([
         { $sort: { name: 1, _id: 1 } }, { $skip: skip }, { $limit: limit },
@@ -1137,10 +1147,14 @@ function menuProducts(skip, limit) {
 
 async function generateProductListMessageAndKeyboard(page = 1) {
     const productsPerPage = 10;
-    const totalProducts = await Product.countDocuments();
+    page = Number.isSafeInteger(page) && page > 0 && page <= 1000000 ? page : 1;
+    const readPage = offset => menuProducts(offset, productsPerPage);
+    const [totalProducts, requested] = await Promise.all([
+        Product.countDocuments(), readPage((page - 1) * productsPerPage),
+    ]);
     const totalPages = Math.max(1, Math.ceil(totalProducts / productsPerPage));
-    page = Math.min(Math.max(1, page), totalPages);
-    const products = await menuProducts((page - 1) * productsPerPage, productsPerPage);
+    const products = page > totalPages ? await readPage((totalPages - 1) * productsPerPage) : requested;
+    page = Math.min(page, totalPages);
 
     let message = `*LIST PRODUK*\nPage ${page}/${totalPages}\n────────────✧\n`;
     const keyboardButtons = [];
@@ -1416,7 +1430,7 @@ function formatBroadcastSummary(result) {
 
 async function generateProductDetailsMessageAndKeyboard(productId, page) {
     try {
-        const product = await Product.findOne({ id: productId }).lean();
+        const [product] = await Product.aggregate([{ $match: { id: productId } }, { $project: PRODUCT_MENU_FIELDS }]);
 
         if (!product) {
             return { 
@@ -1436,7 +1450,7 @@ async function generateProductDetailsMessageAndKeyboard(productId, page) {
 
         const variantButtons = [];
         product.variants.forEach(v => {
-            const stockCount = (Array.isArray(v.stock) ? v.stock.length : 0);
+            const stockCount = v.stockCount || 0;
             const stockEmoji = stockCount > 0 ? '✅' : '❌';
             const stockStatus = stockCount > 0 ? `Stok: ${stockCount}` : 'Stok: Habis';
             
@@ -1480,8 +1494,8 @@ async function generateProductDetailsMessageAndKeyboard(productId, page) {
     }
 }
 
-async function generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page) {
-    const { product, variant } = await findProductAndVariant(productId, variantSlug);
+async function generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page, selection) {
+    const { product, variant } = selection || await findProductAndVariant(productId, variantSlug);
     if (!product || !variant) {
         return { message: '❌ Produk atau varian tidak ditemukan.', keyboard: Markup.inlineKeyboard([Markup.button.callback('⬅️ Kembali', `list_products_${page}`)]) };
     }
@@ -1541,6 +1555,11 @@ async function generatePaymentMessageAndKeyboard(productId, variantSlug, quantit
     const { product, variant } = await findProductAndVariant(productId, variantSlug);
     if (!product || !variant) {
         return { message: '❌ Produk atau varian tidak ditemukan.', keyboard: Markup.inlineKeyboard([Markup.button.callback('⬅️ Kembali', `list_products_${page}`)]) };
+    }
+
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > variant.stockCount) {
+        return { message: 'Stok berubah. Silakan pilih ulang jumlah pembelian.',
+            keyboard: Markup.inlineKeyboard([[Markup.button.callback('⬅️ Kembali', `list_products_${page}`)]]) };
     }
 
     let hargaPerPcs = variant.price;
@@ -1691,15 +1710,16 @@ bot.action(/^buy_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
         const quantity = parseInt(ctx.match[3]);
         const page = parseInt(ctx.match[4]);
 
-        const { variant } = await findProductAndVariant(productId, variantSlug);
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const { variant } = selection;
 
         if (!variant || variant.stockCount === 0) {
             await ctx.answerCbQuery('STOK KOSONG, SILAHKAN PILIH VARIANT LAIN', { show_alert: true });
             return;
         }
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
 
-        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page);
+        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, quantity, page, selection);
 
         if (ctx.callbackQuery.message.photo) {
             await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
@@ -1711,46 +1731,24 @@ bot.action(/^buy_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
     }
 });
 
-bot.action(/^qty_mod:([^:]+):(.+):(-?\d+):(\d+):(\d+)$/, async (ctx) => {
+bot.action(/^qty_mod:([^:]+):(.+):(-?\d+):(\d+):(\d+)$/, async ctx => {
     try {
-        const [, productId, variantSlug, changeAmountStr, currentQtyStr, pageStr] = ctx.match;
-        // ... (sisa isi fungsi ini sama persis seperti sebelumnya, tidak perlu diubah)
-        const changeAmount = parseInt(changeAmountStr, 10);
-        const currentQty = parseInt(currentQtyStr, 10);
-        const page = parseInt(pageStr, 10);
-
-        let newQty = currentQty + changeAmount;
-
-        const { variant } = await findProductAndVariant(productId, variantSlug);
-        if (!variant) {
-            return await ctx.answerCbQuery('❌ Varian produk tidak ditemukan.', { show_alert: true });
-        }
-
-        const maxStock = variant.stock.length;
-
-        if (newQty < 1) newQty = 1;
-        if (newQty > maxStock) {
-            await ctx.answerCbQuery(`⚠️ Stok tidak mencukupi. Sisa stok: ${maxStock}`, { show_alert: false });
-            newQty = maxStock;
-        }
-
-        if (newQty !== currentQty) {
-            await ctx.answerCbQuery();
-            const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, newQty, page);
-
-            try {
-                await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-            } catch (e) {
-                if (!e.message.includes('message is not modified')) {
-                    console.error('Error updating quantity message:', e);
-                }
-            }
-        } else {
-            await ctx.answerCbQuery();
-        }
+        const [, productId, variantSlug, change, current, page] = ctx.match;
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const maxStock = selection.variant?.stockCount || 0;
+        if (!maxStock) return ctx.answerCbQuery('Stok habis.', { show_alert: true }).catch(() => {});
+        const requested = Math.max(1, Number(current) + Number(change));
+        const quantity = Math.min(maxStock, requested);
+        ctx.answerCbQuery(requested > maxStock ? 'Sisa stok ' + maxStock : undefined).catch(() => {});
+        if (quantity === Number(current)) return;
+        const { message, keyboard } = await generateQuantityMessageAndKeyboard(
+            productId, variantSlug, quantity, Number(page), selection);
+        const options = { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup };
+        if (ctx.callbackQuery.message.photo) await ctx.editMessageCaption(message, options);
+        else await ctx.editMessageText(message, options);
     } catch (error) {
-        console.error('Error in qty_mod buttons:', error);
-        await ctx.answerCbQuery('❌ Terjadi kesalahan saat mengubah jumlah.', { show_alert: true });
+        if (String(error.message).includes('message is not modified')) return;
+        await ctx.reply('Jumlah belum diperbarui. Buka kembali daftar produk.').catch(() => {});
     }
 });
 
@@ -1761,21 +1759,23 @@ bot.action(/^qty_set:([^:]+):(.+):(\d+):(\d+)$/, async (ctx) => {
         let newQty = parseInt(qtyStr, 10);
         const page = parseInt(pageStr, 10);
 
-        const { variant } = await findProductAndVariant(productId, variantSlug);
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const { variant } = selection;
         if (!variant) {
             return await ctx.answerCbQuery('❌ Varian produk tidak ditemukan.', { show_alert: true });
         }
 
-        const maxStock = variant.stock.length;
+        const maxStock = variant.stockCount;
+        if (!maxStock) return ctx.answerCbQuery('Stok habis.', { show_alert: true }).catch(() => {});
         if (newQty < 1) newQty = 1;
         if (newQty > maxStock) {
             await ctx.answerCbQuery(`⚠️ Stok tidak mencukupi. Sisa stok: ${maxStock}`, { show_alert: true });
             newQty = maxStock;
         } else {
-            await ctx.answerCbQuery();
+            ctx.answerCbQuery().catch(() => {});
         }
 
-        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, newQty, page);
+        const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, newQty, page, selection);
         try {
             if (ctx.callbackQuery.message.photo) {
                 await ctx.editMessageCaption(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
@@ -1800,16 +1800,18 @@ bot.action(/^qty_custom:([^:]+):(.+):(\d+)$/, async (ctx) => {
         const page = parseInt(pageStr, 10);
         const userId = ctx.from.id.toString();
 
-        const { variant } = await findProductAndVariant(productId, variantSlug);
+        const selection = await findProductAndVariant(productId, variantSlug);
+        const { variant } = selection;
         if (!variant) {
             return await ctx.answerCbQuery('❌ Varian produk tidak ditemukan.', { show_alert: true });
         }
-        const maxStock = variant.stock.length;
+        const maxStock = variant.stockCount;
+        if (!maxStock) return ctx.answerCbQuery('Stok habis.', { show_alert: true }).catch(() => {});
 
         // Simpan konteks agar handler teks tahu ini input jumlah custom
         userStates[userId] = { state: 'awaiting_custom_qty', productId, variantSlug, page, maxStock };
 
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
         await ctx.reply(`✍️ Ketik jumlah yang Anda inginkan (1 - ${maxStock}), lalu kirim.\n\nContoh: 15`);
     } catch (error) {
         console.error('Error in qty_custom button:', error);
@@ -1819,7 +1821,7 @@ bot.action(/^qty_custom:([^:]+):(.+):(\d+)$/, async (ctx) => {
 
 bot.action(/^proceed_payment:([^:]+):(.+):(\d+):(\d+)$/, async (ctx) => {
     try {
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
         const [, productId, variantSlug, quantityStr, pageStr] = ctx.match;
         const quantity = parseInt(quantityStr, 10);
         const page = parseInt(pageStr, 10);
@@ -1838,7 +1840,7 @@ bot.action(/^proceed_payment:([^:]+):(.+):(\d+):(\d+)$/, async (ctx) => {
 
 bot.action(/^back_to_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
     try {
-        await ctx.answerCbQuery();
+        ctx.answerCbQuery().catch(() => {});
         const productId = ctx.match[1];
         const variantSlug = ctx.match[2];
         const quantity = parseInt(ctx.match[3]);
@@ -1874,218 +1876,22 @@ bot.action(/^back_to_details_([^_]+)_page_(\d+)$/, async (ctx) => {
 
 // FINAL -NOTIF/all.js
 
-bot.action(/^dana_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
-    let workingMsg, qrPhotoMsg;
-    const productId = ctx.match[1];
-    const variantSlug = ctx.match[2];
-    const quantity = parseInt(ctx.match[3]);
-    const internalOrderId = `WXSID-${ctx.from.id}-${Date.now()}`;
-    let reservedItems = [];
-    let transactionCommitted = false; // <-- Penanda baru
-
-    const session = await mongoose.startSession();
-    session.startTransaction();
-
-    try {
-        await ctx.deleteMessage();
-        workingMsg = await ctx.reply('⏳ *Membuat invoice unik Anda...*', { parse_mode: 'Markdown' });
-
-        const product = await Product.findOne({ id: productId }).session(session);
-        if (!product) throw new Error('Produk tidak ditemukan.');
-
-        const variant = product.variants.find(v => v.slug === variantSlug);
-        if (!variant || !variant.stock || variant.stock.length < quantity) {
-            throw new Error('Maaf, stok tidak mencukupi.');
-        }
-
-        reservedItems = variant.stock.slice(0, quantity);
-        variant.stock.splice(0, quantity);
-        variant.reserved_stock.push(...reservedItems);
-        await product.save({ session });
-
-        const totalHarga = quantity * (variant.bulk_pricing && quantity >= variant.bulk_pricing.min_quantity ? variant.bulk_pricing.price_per_item : variant.price);
-        const finalAmount = Math.round(totalHarga + (totalHarga * 0.002) + (Math.floor(Math.random() * 10) + 1));
-
-        await new Order({
-            orderId: internalOrderId,
-            amount: finalAmount,
-            status: "PENDING",
-            productId, variantSlug, quantity, reservedItems,
-            productName: product.name,
-            variantName: variant.name,
-            customerInfo: { telegramUserId: ctx.from.id.toString(), first_name: ctx.from.first_name },
-            paymentGateway: "dana",
-        }).save({ session });
-
-        await session.commitTransaction();
-        transactionCommitted = true; // <-- Tandai transaksi DB berhasil
-
-        await dana.createDanaPayment(internalOrderId, finalAmount);
-        const qrImageBuffer = await dana.generateDanaQris(finalAmount);
-        
-        const caption = `📁 *Invoice DANA Berhasil Dibuat*\n\`\`\`\n${internalOrderId}\n\`\`\`\n────────────✧\n*HANYA SUPPORT PEMBAYARAN LEWAT DANA!*\n────────────✧\n*Info Item:*\n— Total Harga: Rp ${totalHarga.toLocaleString('id-ID')}\n— Jumlah: ${quantity}x\n\n*Info Pembayaran:*\n— ID Transaksi: \`${internalOrderId}\`\n— Total Dibayar: Rp ${finalAmount.toLocaleString('id-ID')}\n— Kedaluwarsa: 3 Menit`;
-        const keyboard = Markup.inlineKeyboard([[Markup.button.callback('Batalkan Pembelian', `cancel_payment_dana_${internalOrderId}`)]]);
-        
-        if (workingMsg) await ctx.deleteMessage().catch(() => {});
-        qrPhotoMsg = await ctx.replyWithPhoto({ source: qrImageBuffer }, { caption, parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-
-        // ... (Sisa kode polling tetap sama)
-        const pollInterval = 3000;
-        const pollDuration = 180000;
-        let isHandled = false;
-
-        const stopPolling = () => {
-            const sessionData = paymentSessions.get(internalOrderId);
-            if (sessionData) {
-                clearInterval(sessionData.pollingId);
-                clearTimeout(sessionData.timeoutId);
-                paymentSessions.delete(internalOrderId);
-            }
-        };
-        
-        const check = async () => {
-            if (isHandled) return;
-            const result = await checkLegacyPayment(internalOrderId, 'dana');
-            if (result) { isHandled = true; stopPolling(); }
-        };
-        const timeoutId = setTimeout(() => {
-            stopPolling();
-            check().catch(err => console.error('[DANA]', err.message));
-        }, pollDuration);
-        const pollingId = setInterval(() => check().catch(err => console.error('[DANA]', err.message)), pollInterval);
-
-        paymentSessions.set(internalOrderId, { pollingId, timeoutId, qrPhotoMsgId: qrPhotoMsg.message_id });
-
-    } catch (error) {
-        console.error('Error in DANA action:', error);
-        
-        // Logika penanganan error yang baru
-        if (!transactionCommitted) {
-            // Jika error terjadi SEBELUM commit, batalkan transaksi DB
-            await session.abortTransaction();
-        } else {
-            // Jika error terjadi SETELAH commit, jalankan recovery stok manual
-            if (reservedItems.length) await flagInvoiceProblem(internalOrderId);
-        }
-
-        if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
-        await ctx.reply('❌ Maaf, terjadi kesalahan internal saat membuat invoice. Silakan coba lagi nanti.');
-
-    } finally {
-        session.endSession();
-    }
+// These gateways are no longer offered in the checkout menu. Keep the
+// reconciliation and cancellation handlers for previously issued invoices.
+bot.action(/^(?:dana|qris)_([^_]+)_(.*?)_(\d+)$/, async ctx => {
+    await ctx.answerCbQuery('Menu lama. Buka /start untuk memesan kembali.', { show_alert: true }).catch(() => {});
 });
-
-bot.action(/^qris_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
-    let workingMsg, qrPhotoMsg;
-    const productId = ctx.match[1];
-    const variantSlug = ctx.match[2];
-    const quantity = parseInt(ctx.match[3]);
-    const internalOrderId = `WXSID-${ctx.from.id}-${Date.now()}`;
-    let reservedItems = [];
-    let transactionCommitted = false; // <-- Penanda baru
-
-    const session = await mongoose.startSession();
-    session.startTransaction();
-
-    try {
-        await ctx.deleteMessage();
-        workingMsg = await ctx.reply('⏳ *Membuat QRIS, mohon tunggu...*', { parse_mode: 'Markdown' });
-
-        const product = await Product.findOne({ id: productId }).session(session);
-        if (!product) throw new Error('Produk tidak ditemukan.');
-
-        const variant = product.variants.find(v => v.slug === variantSlug);
-        if (!variant || !variant.stock || variant.stock.length < quantity) {
-            throw new Error('Maaf, stok tidak mencukupi.');
-        }
-
-        reservedItems = variant.stock.slice(0, quantity);
-        variant.stock.splice(0, quantity);
-        variant.reserved_stock.push(...reservedItems);
-        await product.save({ session });
-
-        const totalHarga = quantity * (variant.bulk_pricing && quantity >= variant.bulk_pricing.min_quantity ? variant.bulk_pricing.price_per_item : variant.price);
-        
-        const orderDetails = { productId, variantSlug, productName: product.name, variantName: variant.name, quantity, reservedItems };
-        const customerInfo = { telegramUserId: ctx.from.id.toString(), first_name: ctx.from.first_name };
-        
-        const payment = await linkqu.createOrder(internalOrderId, totalHarga, orderDetails, customerInfo);
-        
-        await new Order({
-            orderId: payment.realOrderId,
-            internalRefId: internalOrderId,
-            amount: payment.amount,
-            status: "PENDING",
-            ...orderDetails,
-            customerInfo,
-            paymentGateway: "linkqu",
-        }).save({ session });
-        
-        await session.commitTransaction();
-        transactionCommitted = true; // <-- Tandai transaksi DB berhasil
-
-        const totalToPay = (payment.amount || totalHarga) + (payment.fee || 0);
-        const caption = `📁 *Invoice Berhasil Dibuat*\n\`\`\`\n${payment.realOrderId}\n\`\`\`\n────────────✧\n*QRIS SEMUA PEMBAYARAN*\n────────────✧\n*Info Item:*\n— Total Harga: Rp ${totalHarga.toLocaleString('id-ID')}\n— Jumlah: ${quantity}x\n\n*Info Pembayaran:*\n— ID Transaksi: \`${payment.realOrderId}\`\n— Total Dibayar: Rp ${totalHarga.toLocaleString('id-ID')}\n— Kedaluwarsa: 3 Menit`;
-        
-        const keyboard = Markup.inlineKeyboard([[Markup.button.callback('Batalkan Pembelian', `cancel_payment_${payment.realOrderId}`)]]);
-        
-        await ctx.deleteMessage().catch(()=>{});
-        qrPhotoMsg = await ctx.replyWithPhoto(payment.qrImage, { caption, parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
-
-        const pollInterval = 10000;
-        const pollDuration = 180000;
-        let isHandled = false;
-
-        const stopPolling = () => {
-            const sessionData = paymentSessions.get(payment.realOrderId);
-            if (sessionData) {
-                clearInterval(sessionData.pollingId);
-                clearTimeout(sessionData.timeoutId);
-                paymentSessions.delete(payment.realOrderId);
-            }
-        };
-        
-        // REVISI: Fungsi handleExpiry sekarang menggunakan Mongoose
-        const check = async () => {
-            if (isHandled) return;
-            const result = await checkLegacyPayment(payment.realOrderId, 'linkqu');
-            if (result) { isHandled = true; stopPolling(); }
-        };
-        const timeoutId = setTimeout(() => {
-            stopPolling();
-            check().catch(err => console.error('[LINKQU]', err.message));
-        }, pollDuration);
-        const pollingId = setInterval(() => check().catch(err => console.error('[LINKQU]', err.message)), pollInterval);
-
-        paymentSessions.set(payment.realOrderId, { pollingId, timeoutId, qrPhotoMsgId: qrPhotoMsg.message_id });
-
-    } catch (error) {
-        console.error('Error in Linkqu action:', error);
-        
-        // Logika penanganan error yang baru
-        if (!transactionCommitted) {
-            // Jika error terjadi SEBELUM commit, batalkan transaksi DB
-            await session.abortTransaction();
-        } else {
-            // Jika error terjadi SETELAH commit, jalankan recovery stok manual
-            if (reservedItems.length) await flagInvoiceProblem(internalOrderId);
-        }
-
-        if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
-        await ctx.reply('❌ Maaf, terjadi kesalahan internal saat membuat invoice. Silakan coba lagi nanti.');
-
-    } finally {
-        session.endSession();
-    }
-});
-
 
 bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
     let workingMsg, qrPhotoMsg;
     const productId = ctx.match[1];
     const variantSlug = ctx.match[2];
     const quantity = parseInt(ctx.match[3]);
+    const telegramCheckoutKey = checkout.checkoutKey(ctx);
+    if (!telegramCheckoutKey || !Number.isSafeInteger(quantity) || quantity < 1) {
+        return ctx.answerCbQuery('Pesanan tidak valid. Buka /start.', { show_alert: true }).catch(() => {});
+    }
+    await ctx.answerCbQuery().catch(() => {});
     // Prefix ALIM- = PENANDA order milik tokotelealim. Bila memakai akun Pakasir
     // yang sama dengan tokoteledompet, bot tokoteledompet mengenali prefix ini dan
     // MENGABAIKAN callback-nya (tidak diproses sebagai order sendiri).
@@ -2125,8 +1931,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
 
         reservedItems = variant.stock.slice(0, quantity);
         variant.stock.splice(0, quantity);
-        variant.reserved_stock.push(...reservedItems);
-        await product.save({ session });
+        await checkout.reserve(Product, product, variant, reservedItems, quantity, session);
 
         let hargaPerPcs = variant.price;
         if (variant.bulk_pricing && quantity >= variant.bulk_pricing.min_quantity) {
@@ -2138,7 +1943,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         // di LUAR transaksi. Dengan begitu pembeli lain tidak kena "write conflict" saat
         // server Pakasir lambat. Kegagalan yang ambigu harus diverifikasi.
         await new Order({
-            orderId: internalOrderId,
+            orderId: internalOrderId, telegramCheckoutKey, pendingTelegramBuyer: String(ctx.from.id),
             internalRefId: internalOrderId,
             amount: totalHarga,           // nominal dasar (diterima merchant) -> statistik
             status: "PENDING",
@@ -2273,6 +2078,9 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
         }
         const stokHabis = !!(error && error.message === 'Maaf, stok tidak mencukupi.');
         if (workingMsg) await ctx.deleteMessage(workingMsg.message_id).catch(() => {});
+        if (!transactionCommitted && error.code === 11000) {
+            return ctx.reply('Pesanan sudah tercatat atau ada tagihan aktif. Cek invoice dan riwayat sebelum membayar.').catch(() => {});
+        }
         await ctx.reply(stokHabis
             ? '❌ Maaf, stok tidak mencukupi (baru saja habis dibeli). Silakan kurangi jumlah atau coba lagi nanti.'
             : transactionCommitted ? 'Invoice perlu diperiksa admin. Jangan membayar ulang.' : 'Invoice belum berhasil dibuat.').catch(() => {});
@@ -2621,8 +2429,9 @@ bot.hears(/^[^\/]/, async (ctx) => {
             let qty = parseInt(String(ctx.message.text).replace(/\D/g, ''), 10);
 
             // Ambil stok terkini (mungkin berubah sejak tombol ditekan)
-            const { variant } = await findProductAndVariant(productId, variantSlug);
-            const maxStock = variant ? variant.stock.length : 0;
+            const selection = await findProductAndVariant(productId, variantSlug);
+            const { variant } = selection;
+            const maxStock = variant?.stockCount || 0;
 
             if (!variant || maxStock === 0) {
                 delete userStates[userId];
@@ -2636,7 +2445,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
             }
 
             delete userStates[userId];
-            const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, qty, page);
+            const { message, keyboard } = await generateQuantityMessageAndKeyboard(productId, variantSlug, qty, page, selection);
             await ctx.reply(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
 
         } else if (userState.state === 'awaiting_stock') {
@@ -3345,6 +3154,7 @@ function schedule(job, firstDelay, interval) {
 }
 connectWithRetry(async () => {
     if (mongoose.connection.readyState !== 1) await connectDB();
+    await Order.createIndexes();
     await Order.updateMany({ status: 'PENDING', expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
 }, shutdown.signal).then(() => {
     if (shutdown.signal.aborted) return;

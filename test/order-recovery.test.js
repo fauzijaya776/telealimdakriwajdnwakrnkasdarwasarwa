@@ -115,3 +115,13 @@ test('pending gets an independent first batch and status mismatches never releas
     assert.deepEqual(calls[2],['interrupted',true]);
     assert.equal(calls.length,3);
 });
+
+test('ambiguous duplicate hold cannot be released or delivered',async()=>{
+    const {state,api}=harness();
+    state.product.variants[0].reserved_stock=['a','a'];
+    await assert.rejects(api.release('A','pakasir','expired'));
+    await api.settle('A','pakasir');
+    assert.equal(state.order.deliveryState,'REVIEW');
+    assert.deepEqual(state.order.reservedItems,[]);
+    assert.deepEqual(state.product.variants[0].stock,['b']);
+});

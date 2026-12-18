@@ -48,6 +48,10 @@ async function guardNewQris(Order, telegramUserId) {
   // 1) Satu pesanan, satu QRIS: yang masih berlaku harus dibayar/dibatalkan dulu.
   const live = mine.find((o) => o.status === "PENDING" && now - new Date(o.createdAt).getTime() < 15 * 60 * 1000);
   if (live) return { live };
+  // An old unresolved payment must be reconciled before issuing another QR.
+  if (mine.some(o => o.status === 'PENDING')) {
+    return { error: 'Tagihan sebelumnya sedang diperiksa. Jangan bayar ulang. Hubungi admin.' };
+  }
 
   // 2) Tak dibayar berturut-turut.
   let streak = 0;

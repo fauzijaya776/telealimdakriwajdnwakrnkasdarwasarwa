@@ -17,7 +17,8 @@ function createOrders({ connection, Product, Order, User }) {
             const valid = variant && order.quantity > 0 && items?.length === order.quantity &&
                 new Set(items).size === items.length && items.every(item => late
                     ? !variant.reserved_stock.includes(item) && variant.stock.indexOf(item) === variant.stock.lastIndexOf(item)
-                    : variant.reserved_stock.includes(item) && !variant.stock.includes(item));
+                    : variant.reserved_stock.indexOf(item) >= 0 &&
+                      variant.reserved_stock.indexOf(item) === variant.reserved_stock.lastIndexOf(item) && !variant.stock.includes(item));
             if (valid) {
                 if (late) variant.stock.splice(0, order.quantity);
                 else variant.reserved_stock = variant.reserved_stock.filter(item => !items.includes(item));
@@ -48,7 +49,8 @@ function createOrders({ connection, Product, Order, User }) {
             const variant = product?.variants.find(v => v.slug === order.variantSlug);
             const items = order.reservedItems;
             if (!variant || !items?.length || items.length !== order.quantity || new Set(items).size !== items.length ||
-                items.some(item => !variant.reserved_stock.includes(item) || variant.stock.includes(item))) {
+                items.some(item => !variant.reserved_stock.includes(item) || variant.stock.includes(item) ||
+                    variant.reserved_stock.indexOf(item) !== variant.reserved_stock.lastIndexOf(item))) {
                 throw Error('Reservasi tidak cocok: ' + orderId);
             }
             variant.reserved_stock = variant.reserved_stock.filter(item => !items.includes(item));
