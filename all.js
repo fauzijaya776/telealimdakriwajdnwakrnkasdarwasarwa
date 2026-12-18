@@ -69,6 +69,23 @@ const { connectWithRetry, createDispatcher } = require('./bot_runtime');
 const protectTelegram = require('./telegram_timeout');
 const shutdown = new AbortController();
 let initialized = false;
+let invoiceIndexReady = false;
+async function ensureInvoiceIndex() {
+    if (invoiceIndexReady) return;
+    try {
+        await Order.collection.createIndex({ pakasirTxnId:1 }, {
+            name:'unique_qris_transaction', unique:true,
+            partialFilterExpression:{ paymentGateway:'pakasir', pakasirTxnId:{ $type:'string' } },
+        });
+        invoiceIndexReady = true;
+    } catch (error) {
+        console.error('[QRIS] Indeks transaksi belum siap', error.code || error.name);
+        if (error.code !== 11000) throw error;
+        // Preserve navigation and never delete conflicting historic orders.
+        await Promise.allSettled(ownerIdList().map(id => bot.telegram.sendMessage(id,
+            'QRIS dihentikan sementara karena ID transaksi ganda. Periksa pesanan lama sebelum membuka checkout.')));
+    }
+}
 const databaseReady = () => initialized && mongoose.connection.readyState === 1;
 const app = express();
 const bot = new Telegraf(process.env.BOT_TOKEN);
@@ -1887,6 +1904,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
     const productId = ctx.match[1];
     const variantSlug = ctx.match[2];
     const quantity = parseInt(ctx.match[3]);
+    if (!invoiceIndexReady) return ctx.answerCbQuery('Checkout sedang diperiksa admin.', { show_alert:true }).catch(() => {});
     const telegramCheckoutKey = checkout.checkoutKey(ctx);
     if (!telegramCheckoutKey || !Number.isSafeInteger(quantity) || quantity < 1) {
         return ctx.answerCbQuery('Pesanan tidak valid. Buka /start.', { show_alert: true }).catch(() => {});
@@ -1956,6 +1974,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
 
         // SATU kali panggil, tanpa retry (generate berulang dianggap spam oleh provider).
         const rawPayment = await qrisGw.createTransaction(internalOrderId, totalHarga);
+        await require('./invoice_identity').saveIdentity(Order, internalOrderId, totalHarga, rawPayment);
         console.log('[QRIS] Invoice dibuat:', JSON.stringify({ order: internalOrderId, txn: rawPayment.txnId, amount: rawPayment.amount, fee: rawPayment.fee, total: rawPayment.totalBayar }));
 
         const payment = {
@@ -1967,12 +1986,6 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             totalBayar: rawPayment.totalBayar,           // yang dibayar customer (sudah + fee)
             fee: rawPayment.fee,
         };
-        if (!payment.qrString) throw new Error("QR String tidak ditemukan dari response gateway QRIS");
-
-        await Order.updateOne(
-            { orderId: internalOrderId },
-            { $set: { pakasirTxnId: payment.txnId, fee: payment.fee, totalPaid: payment.totalBayar, depositId: payment.realOrderId } }
-        );
         const isAgp = qrisGw.isAgpTxn(payment.txnId);
         const pollInterval = isAgp ? 10000 : 5000;
         const pollDuration = isAgp
@@ -2030,7 +2043,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             isHandled = true;
             finish();
             // Cek terakhir ke Pakasir: jangan batalkan order yang ternyata sudah dibayar.
-            const status = await pakasirStatusOf(payment.txnId, payment.amount);
+            const status = await pakasirStatusOf(payment.txnId, payment.amount, internalOrderId);
             if (status === 'completed') return onPaid();
             if (!terminal.has(status)) {
                 await ctx.reply('Pembayaran masih diperiksa. Jangan bayar ulang.').catch(() => {});
@@ -2047,7 +2060,7 @@ bot.action(/^tokopay_([^_]+)_(.*?)_(\d+)$/, async (ctx) => {
             if (Date.now() - startedAt > pollDuration) { await handleExpiry(); return; }
             polling = true;
             try {
-                if (await pakasirStatusOf(payment.txnId, payment.amount) === 'completed') {
+                if (await pakasirStatusOf(payment.txnId, payment.amount, internalOrderId) === 'completed') {
                     // Tetap diproses walau timer kedaluwarsa jalan bersamaan: fungsi pemenuhan
                     // bersifat atomik, jadi akun tidak mungkin terkirim dua kali.
                     isHandled = true;
@@ -2120,12 +2133,16 @@ async function fulfillPayment(orderId, gateway, details) {
     return { ok: true };
 }
 
-async function pakasirStatusOf(txnId, amount) {
+async function pakasirStatusOf(txnId, amount, orderId) {
     if (!txnId) return null;
     try {
+        if (!invoiceIndexReady && await Order.countDocuments({ paymentGateway:'pakasir', pakasirTxnId:txnId }) !== 1) return null;
         const result = await qrisGw.checkPaymentStatus(txnId);
+        if (result?.order_id && String(result.order_id) !== orderId) return null;
+        if (result?.is_sandbox === true || ['1','true'].includes(String(result?.is_sandbox))) return null;
         if (!result || (result.txn_id && String(result.txn_id) !== String(txnId))) return null;
         if (result.amount != null && Number(result.amount) !== Number(amount)) return null;
+        if (result.amount == null && !result.txn_id) return null;
         return String(result.status || '').toLowerCase() || null;
     } catch { return null; }
 }
@@ -2190,7 +2207,7 @@ async function sweepPakasirOrders() {
                 if (paymentSessions.has(order.orderId)) continue;
                 try {
                     await Order.updateOne({ _id: order._id }, { $set: { pakasirCheckedAt: new Date() } });
-                    const status = await pakasirStatusOf(order.pakasirTxnId, order.amount);
+                    const status = await pakasirStatusOf(order.pakasirTxnId, order.amount, order.orderId);
                     if (status === 'completed') await fulfillPayment(order.orderId, 'pakasir');
                     else if (terminal.has(status) && order.status === 'PENDING') {
                         await orderStore.release(order.orderId, 'pakasir', status);
@@ -2212,10 +2229,10 @@ bot.action(/^cancel_payment_pakasir_(.*)$/, async ctx => {
     const order = await Order.findOne({ orderId, paymentGateway: 'pakasir', status: 'PENDING',
         'customerInfo.telegramUserId': String(ctx.from.id) }).lean();
     if (!order) return ctx.reply('Pesanan tidak ditemukan atau sudah diproses.');
-    let status = await pakasirStatusOf(order.pakasirTxnId, order.amount);
+    let status = await pakasirStatusOf(order.pakasirTxnId, order.amount, order.orderId);
     if (status === 'pending' && qrisGw.isAgpTxn(order.pakasirTxnId)) {
         await qrisGw.cancelTransaction(order.pakasirTxnId);
-        status = await pakasirStatusOf(order.pakasirTxnId, order.amount);
+        status = await pakasirStatusOf(order.pakasirTxnId, order.amount, order.orderId);
     }
     if (status === 'completed') {
         await fulfillPayment(orderId, 'pakasir');
@@ -3155,6 +3172,7 @@ function schedule(job, firstDelay, interval) {
 connectWithRetry(async () => {
     if (mongoose.connection.readyState !== 1) await connectDB();
     await Order.createIndexes();
+    await ensureInvoiceIndex();
     await Order.updateMany({ status: 'PENDING', expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
 }, shutdown.signal).then(() => {
     if (shutdown.signal.aborted) return;
@@ -3162,6 +3180,7 @@ connectWithRetry(async () => {
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
     schedule(sweepPakasirOrders, 5000, 60000);
+    schedule(ensureInvoiceIndex, 3600000, 3600000);
     schedule(broadcastJobs.resume, 5000, 30000);
     schedule(recoverDeliveries, 3000, 30000);
     schedule(recoverLegacy, 15000, 120000);

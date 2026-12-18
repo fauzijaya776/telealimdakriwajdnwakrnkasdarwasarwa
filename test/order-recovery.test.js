@@ -94,7 +94,7 @@ test('late payment takes fresh inventory or requests review when none remains', 
 test('pending gets an independent first batch and status mismatches never release stock', async () => {
     const source = fs.readFileSync(require.resolve('../all'), 'utf8');
     const calls = [];
-    const context = { console, paymentSessions: new Map(), terminal: require('../order_recovery').terminal,
+    const context = { invoiceIndexReady:true, console, paymentSessions: new Map(), terminal: require('../order_recovery').terminal,
         flagInvoiceProblem: async (id, missing) => calls.push([id, missing]),
         Order: { find: filter => ({
             select: () => ({ limit: () => ({ lean: async () => {
