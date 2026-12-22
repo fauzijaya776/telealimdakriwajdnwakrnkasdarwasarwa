@@ -1001,6 +1001,13 @@ app.get('/api-docs', authMiddleware, async (req, res) => {
 
 // Wajib join channel testimoni sebelum memakai bot (owner dikecualikan).
 // Bot harus ADMIN di channel. Atur lewat env FORCE_JOIN_CHANNEL (isi "off" untuk mematikan).
+const restock = require('./restock');
+const restocks = restock.createRestocks({
+    connection: mongoose.connection, key: 'bot:' + process.env.BOT_TOKEN.split(':')[0],
+    User, Product, telegram: bot.telegram,
+});
+restock.attachSettings(bot, User);
+
 const createForceJoin = require('./forcejoin');
 createForceJoin({
     channel: process.env.TESTI_CHANNEL !== undefined ? process.env.TESTI_CHANNEL : '@testiAlimStore',
@@ -1023,7 +1030,7 @@ function escapeMd(text) {
 // FIX BUG UTAMA: customer baru bisa belum punya dokumen di DB (upsert gagal,
 // race saat /start ditekan cepat 2x, atau error transient). Fungsi ini
 // idempotent dan aman terhadap duplicate key (E11000).
-async function ensureUser(from) {
+async function ensureUser(from, privateChat = false) {
     const userId = from.id.toString();
     const username = from.username || 'N/A';
     try {
@@ -1031,6 +1038,7 @@ async function ensureUser(from) {
             { id: userId },
             {
                 $set: { username },
+                ...(privateChat ? { $unset: { broadcastInactive: 1 } } : {}),
                 $setOnInsert: { balance: 0, totalSpent: 0 }
             },
             // setDefaultsOnInsert sengaja DIMATIKAN: nilai awal sudah ditulis
@@ -1063,7 +1071,7 @@ bot.use(async (ctx, next) => {
     //console.log(JSON.stringify(ctx.update, null, 2));
     if (ctx.from && !ctx.from.is_bot) {
         try {
-            ctx.state.user = await trackProfile(ctx, () => ensureUser(ctx.from));
+            ctx.state.user = await trackProfile(ctx, () => ensureUser(ctx.from, ctx.chat?.type === 'private'));
         } catch (error) {
             console.error("Error in user middleware:", error);
         }
@@ -1128,7 +1136,7 @@ async function generateStartMessageAndKeyboard(ctx) {
     // FIX BUG: OWNER_ID yang belum diset membuat .split() melempar TypeError.
     const ADMIN_IDS = (process.env.OWNER_ID || '').split(',').map(id => id.trim()).filter(Boolean);
     const isAdmin = ADMIN_IDS.includes(userId);
-    const keyboardLayout = [['🛒 List Produk', '🧾 Riwayat Transaksi'], ['📦 Cek Stok']];
+    const keyboardLayout = [['🛒 List Produk', '🧾 Riwayat Transaksi'], ['📦 Cek Stok', restock.menuLabel]];
     if (isAdmin) keyboardLayout.push(['⚙️ Admin Panel']);
 
     // Tombol INLINE di bawah teks /start (mirip tombol pada /stock), biar
@@ -1539,8 +1547,8 @@ async function generateQuantityMessageAndKeyboard(productId, variantSlug, quanti
     let message = `🛍️ *Konfirmasi Pesanan Anda*\n\n` +
                   `Berikut adalah rincian pesanan Anda:\n` +
                   `────────────✧\n` +
-                  `*– Produk: ${product.name}*\n` +
-                  `*– Varian: ${variant.name}*\n` +
+                  `*– Produk: ${escapeMd(product.name)}*\n` +
+                  `*– Varian: ${escapeMd(variant.name)}*\n` +
                   `*– Jumlah: ${quantity}*\n\n` +
                   (discountMessage ? `💵 *Harga Normal:* ~Rp ${hargaNormal.toLocaleString('id-ID')}~\n` : '') +
                   `💵 *Total Harga:* Rp ${totalHarga.toLocaleString('id-ID')}` +
@@ -1724,6 +1732,22 @@ bot.action(/^show_product_([^_]+)_page_(\d+)$/, async (ctx) => {
         console.error('Error in show_product_details:', error);
         try { await ctx.answerCbQuery('❌ Gagal memuat produk.', { show_alert: true }); } catch (e) {}
     }
+});
+
+bot.action(/^rst:buy:([a-f0-9]{24})$/, async ctx => {
+    ctx.answerCbQuery().catch(() => {});
+    if (ctx.chat?.type !== 'private') return;
+    const item = await restock.snapshot(Product, ctx.match[1]);
+    if (!item) return ctx.reply('Stok sudah habis atau varian tidak tersedia. Silakan cek List Produk.');
+    if (!item.id || !item.slug || item.id.includes(':') || !Number.isFinite(item.price) ||
+        Buffer.byteLength(`proceed_payment:${item.id}:${item.slug}:${item.count}:1`) > 64) {
+        return ctx.reply('Varian ini belum bisa dipesan lewat tombol. Silakan cek https://alimcloud.id');
+    }
+    const selection = { product: { id: item.id, name: item.name }, variant: {
+        name: item.variant, slug: item.slug, price: item.price, bulk_pricing: item.bulk_pricing, stockCount: item.count,
+    } };
+    const { message, keyboard } = await generateQuantityMessageAndKeyboard(item.id, item.slug, 1, 1, selection);
+    return ctx.reply(message, { parse_mode: 'Markdown', reply_markup: keyboard.reply_markup });
 });
 
 bot.action(/^buy_qty_([^_]+)_(.*?)_(\d+)_page_(\d+)$/, async (ctx) => {
@@ -2473,7 +2497,7 @@ bot.hears(/^[^\/]/, async (ctx) => {
 
         } else if (userState.state === 'awaiting_stock') {
             const stockToAdd = ctx.message.text.split('\n').filter(line => line.trim() !== '');
-            await adminModule.addStock(userState.productId, userState.variantSlug, stockToAdd, ctx);
+            await adminModule.addStock(userState.productId, userState.variantSlug, stockToAdd, ctx, restocks.enqueue);
             delete userStates[userId];
 
         } else if (userState.state === 'awaiting_take_stock_count') {
@@ -3184,6 +3208,7 @@ connectWithRetry(async () => {
     if (shutdown.signal.aborted) return;
     initialized = true;
     renderPing.start();
+    schedule(restocks.run, 10000, 15000);
     schedule(runStorageMaintenance, 30000, MAINTENANCE_INTERVAL_HOURS * 3600000);
     schedule(() => docheck.runDigitalOceanCheck(bot), 60000, docheck.CHECK_INTERVAL_MS);
     schedule(sweepPakasirOrders, 5000, 60000);
@@ -3196,6 +3221,7 @@ connectWithRetry(async () => {
 async function stopService(reason, code = 0) {
     if (shutdown.signal.aborted) return;
     shutdown.abort();
+    restocks.stop();
     renderPing.stop();
     const deadline = setTimeout(() => process.exit(code), code ? 1000 : 25000);
     botRunner.stop(reason);
